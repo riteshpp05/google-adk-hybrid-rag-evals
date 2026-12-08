@@ -6,6 +6,7 @@ from app.adk.runner import AdkChatRuntime
 from app.core.config import Settings
 from app.core.database import DatabasePool
 from app.services.embeddings import EmbeddingService
+from app.services.gemini_client import GeminiService
 from app.services.groq_client import GroqService
 from app.services.hybrid_search import HybridSearchService
 from app.services.ingestion import IngestionService
@@ -26,6 +27,7 @@ class ServiceContainer:
     persistence: PersistenceService
     live_eval: LiveEvalService
     adk_runtime: AdkChatRuntime
+    gemini: GeminiService | None = None
 
 
 def get_container(request: Request) -> ServiceContainer:

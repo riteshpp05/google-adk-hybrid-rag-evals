@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import logging
 import time
@@ -10,10 +11,12 @@ from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.events import Event, EventActions
 from google.adk.models.base_llm import BaseLlm
+from google.adk.models.google_llm import Gemini
 from google.adk.models.lite_llm import LiteLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.genai import types
+from google.genai.errors import APIError
 from pydantic import PrivateAttr
 
 from app.adk.state import (
@@ -29,6 +32,7 @@ from app.adk.state import (
     STATE_HAS_DOCUMENTS,
     STATE_HISTORY,
     STATE_IMAGES,
+    STATE_LLM_PROVIDER,
     STATE_REQUEST_ID,
     STATE_REWRITTEN_QUERY,
     STATE_ROUTED_INTENT,
@@ -44,8 +48,9 @@ from app.adk.state import (
     extract_chunks,
 )
 from app.core.config import Settings
-from app.core.exceptions import ExternalServiceError
+from app.core.exceptions import ConfigurationError, ExternalServiceError
 from app.schemas.chat import ImageAttachmentIn, SSEEvent
+from app.services.gemini_client import GeminiService
 from app.services.groq_client import GroqService
 from app.services.hybrid_search import HybridSearchService
 from app.services.live_eval import LiveEvalService
@@ -81,6 +86,17 @@ def _merged_timings(state: dict[str, Any], updates: dict[str, float]) -> dict[st
     return merged
 
 
+def _is_transient_synthesis_error(exc: Exception) -> bool:
+    if isinstance(exc, APIError) and exc.code in {408, 429, 500, 502, 503, 504}:
+        return True
+    if isinstance(exc, ExternalServiceError):
+        code = exc.details.get("error_code") if isinstance(exc.details, dict) else None
+        if code in {408, 429, 500, 502, 503, 504, "429", "503", "UNAVAILABLE"}:
+            return True
+    msg = str(exc).upper()
+    return any(tok in msg for tok in ("503", "UNAVAILABLE", "429", "RATE_LIMIT", "RESOURCE_EXHAUSTED"))
+
+
 class GuardrailAgent(BaseAgent):
     """ADK agent running meta-llama/llama-prompt-guard-2-86m prior to downstream routing."""
 
@@ -111,7 +127,11 @@ class GuardrailAgent(BaseAgent):
             ),
         )
 
-        score, flagged = await self._groq.check_prompt_guard(state[STATE_USER_MESSAGE])
+        try:
+            score, flagged = await self._groq.check_prompt_guard(state[STATE_USER_MESSAGE])
+        except ConfigurationError as exc:
+            logger.info("Prompt Guard skipped (%s); continuing with score=0.0", exc.message)
+            score, flagged = 0.0, False
         latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
         yield _adk_sse_event(
@@ -205,16 +225,18 @@ class BlockedResponseAgent(BaseAgent):
 
 
 class VisionAnalysisAgent(BaseAgent):
-    """ADK agent inspecting image attachments via Qwen Vision before routing."""
+    """ADK agent inspecting image attachments via Qwen Vision or Gemini Vision before routing."""
 
     _groq: GroqService = PrivateAttr()
+    _gemini: GeminiService | None = PrivateAttr()
 
-    def __init__(self, *, groq: GroqService) -> None:
+    def __init__(self, *, groq: GroqService, gemini: GeminiService | None = None) -> None:
         super().__init__(
             name="vision_analysis_agent",
             description="Extracts OCR text and visual structure from attached images.",
         )
         self._groq = groq
+        self._gemini = gemini
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         state = ctx.session.state
@@ -223,6 +245,9 @@ class VisionAnalysisAgent(BaseAgent):
             return
 
         images = [ImageAttachmentIn(**img) for img in raw_images]
+        provider = str(state.get(STATE_LLM_PROVIDER) or "groq")
+        use_gemini = provider == "gemini" and self._gemini is not None
+        engine_label = "Gemini Vision" if use_gemini else "Qwen Vision"
         started = time.perf_counter()
         yield _adk_sse_event(
             ctx,
@@ -231,12 +256,15 @@ class VisionAnalysisAgent(BaseAgent):
                 event="status",
                 data={
                     "stage": "vision",
-                    "message": f"Analyzing {len(images)} image(s) with Qwen Vision...",
+                    "message": f"Analyzing {len(images)} image(s) with {engine_label}...",
                     "conversation_id": state[STATE_CONVERSATION_ID],
                 },
             ),
         )
-        visual_context = await self._groq.analyze_images(state[STATE_USER_MESSAGE], images)
+        if use_gemini and self._gemini is not None:
+            visual_context = await self._gemini.analyze_images(state[STATE_USER_MESSAGE], images)
+        else:
+            visual_context = await self._groq.analyze_images(state[STATE_USER_MESSAGE], images)
         latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
         yield Event(
@@ -252,17 +280,25 @@ class VisionAnalysisAgent(BaseAgent):
 
 
 class RouterAgent(BaseAgent):
-    """ADK intent router and hybrid-search query rewriter backed by openai/gpt-oss-20b."""
+    """ADK intent router and hybrid-search query rewriter supporting Groq and Gemini."""
 
     _groq: GroqService = PrivateAttr()
+    _gemini: GeminiService | None = PrivateAttr()
     _settings: Settings = PrivateAttr()
 
-    def __init__(self, *, groq: GroqService, settings: Settings) -> None:
+    def __init__(
+        self,
+        *,
+        groq: GroqService,
+        settings: Settings,
+        gemini: GeminiService | None = None,
+    ) -> None:
         super().__init__(
             name="router_agent",
             description="Classifies user intent and rewrites queries for hybrid RAG retrieval.",
         )
         self._groq = groq
+        self._gemini = gemini
         self._settings = settings
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
@@ -283,16 +319,35 @@ class RouterAgent(BaseAgent):
 
         has_images = bool(state.get(STATE_IMAGES))
         has_docs = bool(state.get(STATE_HAS_DOCUMENTS))
-        decision = await self._groq.route_and_rewrite(
-            user_query=state[STATE_USER_MESSAGE],
-            history=state.get(STATE_HISTORY) or [],
-            has_images=has_images,
-            has_documents=has_docs,
-            visual_context=state.get(STATE_VISUAL_CONTEXT) or "",
-        )
-        active_model = (
-            self._settings.groq_vision_model if has_images else self._settings.groq_primary_model
-        )
+        provider = str(state.get(STATE_LLM_PROVIDER) or self._settings.default_llm_provider)
+        use_gemini = provider == "gemini" and self._gemini is not None
+
+        if use_gemini and self._gemini is not None:
+            decision = await self._gemini.route_and_rewrite(
+                user_query=state[STATE_USER_MESSAGE],
+                history=state.get(STATE_HISTORY) or [],
+                has_images=has_images,
+                has_documents=has_docs,
+                visual_context=state.get(STATE_VISUAL_CONTEXT) or "",
+            )
+            router_model = self._settings.gemini_fast_model
+            active_model = (
+                self._settings.gemini_vision_model
+                if has_images
+                else self._settings.gemini_primary_model
+            )
+        else:
+            decision = await self._groq.route_and_rewrite(
+                user_query=state[STATE_USER_MESSAGE],
+                history=state.get(STATE_HISTORY) or [],
+                has_images=has_images,
+                has_documents=has_docs,
+                visual_context=state.get(STATE_VISUAL_CONTEXT) or "",
+            )
+            router_model = self._settings.groq_router_model
+            active_model = (
+                self._settings.groq_vision_model if has_images else self._settings.groq_primary_model
+            )
         latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
         yield _adk_sse_event(
@@ -303,13 +358,13 @@ class RouterAgent(BaseAgent):
                 data={
                     "intent": decision.intent,
                     "active_model": active_model,
-                    "router_model": self._settings.groq_router_model,
+                    "router_model": router_model,
                     "rewritten_query": decision.rewritten_query,
                     "latency_ms": latency_ms,
                 },
             ),
             state_delta={
-                STATE_ROUTER_MODEL: self._settings.groq_router_model,
+                STATE_ROUTER_MODEL: router_model,
                 STATE_ROUTED_INTENT: decision.intent,
                 STATE_REWRITTEN_QUERY: decision.rewritten_query,
                 STATE_ACTIVE_MODEL: active_model,
@@ -397,6 +452,7 @@ class LiveEvalAgent(BaseAgent):
             retrieved_chunks=chunks,
             visual_context=state.get(STATE_VISUAL_CONTEXT) or "",
             guardrail_flagged=bool(state.get(STATE_GUARDRAIL_FLAGGED)),
+            llm_provider=str(state.get(STATE_LLM_PROVIDER) or "groq"),
         )
         live_eval_ms = round((time.perf_counter() - started) * 1000.0, 2)
         timings = _merged_timings(state, {"live_eval_ms": live_eval_ms})
@@ -526,6 +582,9 @@ class MultimodalRagOrchestrator(BaseAgent):
     _retrieval_agent: HybridRetrievalAgent = PrivateAttr()
     _text_llm_agent: LlmAgent = PrivateAttr()
     _vision_llm_agent: LlmAgent = PrivateAttr()
+    _gemini_text_llm_agent: LlmAgent | None = PrivateAttr()
+    _gemini_vision_llm_agent: LlmAgent | None = PrivateAttr()
+    _gemini_fallback_llm_agent: LlmAgent | None = PrivateAttr()
     _live_eval_agent: LiveEvalAgent = PrivateAttr()
 
     def __init__(
@@ -540,20 +599,27 @@ class MultimodalRagOrchestrator(BaseAgent):
         vision_llm_agent: LlmAgent,
         live_eval_agent: LiveEvalAgent,
         settings: Settings,
+        gemini_text_llm_agent: LlmAgent | None = None,
+        gemini_vision_llm_agent: LlmAgent | None = None,
+        gemini_fallback_llm_agent: LlmAgent | None = None,
     ) -> None:
+        sub_agents: list[BaseAgent] = [
+            guardrail_agent,
+            blocked_agent,
+            vision_agent,
+            router_agent,
+            retrieval_agent,
+            text_llm_agent,
+            vision_llm_agent,
+            *([gemini_text_llm_agent] if gemini_text_llm_agent is not None else []),
+            *([gemini_vision_llm_agent] if gemini_vision_llm_agent is not None else []),
+            *([gemini_fallback_llm_agent] if gemini_fallback_llm_agent is not None else []),
+            live_eval_agent,
+        ]
         super().__init__(
             name="multimodal_rag_orchestrator",
             description="End-to-end Google ADK multimodal RAG and evaluation orchestrator.",
-            sub_agents=[
-                guardrail_agent,
-                blocked_agent,
-                vision_agent,
-                router_agent,
-                retrieval_agent,
-                text_llm_agent,
-                vision_llm_agent,
-                live_eval_agent,
-            ],
+            sub_agents=sub_agents,
         )
         self._settings = settings
         self._guardrail_agent = guardrail_agent
@@ -563,6 +629,9 @@ class MultimodalRagOrchestrator(BaseAgent):
         self._retrieval_agent = retrieval_agent
         self._text_llm_agent = text_llm_agent
         self._vision_llm_agent = vision_llm_agent
+        self._gemini_text_llm_agent = gemini_text_llm_agent
+        self._gemini_vision_llm_agent = gemini_vision_llm_agent
+        self._gemini_fallback_llm_agent = gemini_fallback_llm_agent
         self._live_eval_agent = live_eval_agent
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
@@ -590,12 +659,30 @@ class MultimodalRagOrchestrator(BaseAgent):
             async for evt in self._retrieval_agent.run_async(ctx):
                 yield evt
 
-        # 5. ADK LlmAgent Streaming Synthesis (Groq via LiteLlm)
+        # 5. ADK LlmAgent Streaming Synthesis (Groq via LiteLlm or native Gemini)
         has_images = bool(ctx.session.state.get(STATE_IMAGES))
-        synth_agent = self._vision_llm_agent if has_images else self._text_llm_agent
-        active_model = str(
-            ctx.session.state.get(STATE_ACTIVE_MODEL) or self._settings.groq_primary_model
+        provider = str(
+            ctx.session.state.get(STATE_LLM_PROVIDER) or self._settings.default_llm_provider
         )
+        if provider == "gemini" and self._gemini_text_llm_agent is not None:
+            synth_agent = (
+                self._gemini_vision_llm_agent
+                if has_images and self._gemini_vision_llm_agent is not None
+                else self._gemini_text_llm_agent
+            )
+            default_model = (
+                self._settings.gemini_vision_model
+                if has_images
+                else self._settings.gemini_primary_model
+            )
+        else:
+            synth_agent = self._vision_llm_agent if has_images else self._text_llm_agent
+            default_model = (
+                self._settings.groq_vision_model
+                if has_images
+                else self._settings.groq_primary_model
+            )
+        active_model = str(ctx.session.state.get(STATE_ACTIVE_MODEL) or default_model)
 
         yield _adk_sse_event(
             ctx,
@@ -617,54 +704,117 @@ class MultimodalRagOrchestrator(BaseAgent):
         final_text = ""
         token_usage: dict[str, int] = {}
 
-        async for evt in synth_agent.run_async(ctx):
-            if evt.error_code or evt.error_message:
-                raise ExternalServiceError(
-                    evt.error_message or f"ADK model call failed ({evt.error_code})",
-                    details={"model": active_model, "error_code": evt.error_code},
+        candidates: list[tuple[LlmAgent, str]] = [(synth_agent, active_model)]
+        if (
+            provider == "gemini"
+            and self._gemini_fallback_llm_agent is not None
+            and active_model != self._settings.gemini_fast_model
+        ):
+            candidates.append((self._gemini_fallback_llm_agent, self._settings.gemini_fast_model))
+        else:
+            candidates.append((synth_agent, active_model))
+
+        for attempt_idx, (candidate_agent, candidate_model) in enumerate(candidates, start=1):
+            emitted_any_output = False
+            if attempt_idx > 1 and candidate_model != active_model:
+                active_model = candidate_model
+                yield _adk_sse_event(
+                    ctx,
+                    self.name,
+                    SSEEvent(
+                        event="routing",
+                        data={
+                            "intent": str(ctx.session.state.get(STATE_ROUTED_INTENT) or "direct_chat"),
+                            "active_model": active_model,
+                            "router_model": ctx.session.state.get(STATE_ROUTER_MODEL),
+                            "rewritten_query": ctx.session.state.get(STATE_REWRITTEN_QUERY),
+                            "latency_ms": float(
+                                (ctx.session.state.get(STATE_TIMINGS) or {}).get("router_ms", 0.0)
+                            ),
+                        },
+                    ),
+                    state_delta={STATE_ACTIVE_MODEL: active_model},
                 )
-            if evt.usage_metadata:
-                token_usage = {
-                    "prompt_tokens": int(evt.usage_metadata.prompt_token_count or 0),
-                    "completion_tokens": int(evt.usage_metadata.candidates_token_count or 0),
-                    "total_tokens": int(evt.usage_metadata.total_token_count or 0),
-                }
-
-            if evt.content and evt.content.parts:
-                # Filter out internal reasoning thoughts (part.thought == True)
-                answer_delta = "".join(
-                    p.text
-                    for p in evt.content.parts
-                    if p.text and not getattr(p, "thought", False)
+                yield _adk_sse_event(
+                    ctx,
+                    self.name,
+                    SSEEvent(
+                        event="status",
+                        data={
+                            "stage": "generation",
+                            "message": f"Failing over to {active_model}...",
+                            "conversation_id": ctx.session.state[STATE_CONVERSATION_ID],
+                        },
+                    ),
                 )
-                if answer_delta:
-                    if evt.partial:
-                        saw_partial_text = True
-                        if ttft_ms is None:
-                            ttft_ms = round((time.perf_counter() - gen_started) * 1000.0, 2)
-                        collected_parts.append(answer_delta)
-                        yield _adk_sse_event(
-                            ctx,
-                            synth_agent.name,
-                            SSEEvent(event="token", data={"delta": answer_delta}),
+            try:
+                async for evt in candidate_agent.run_async(ctx):
+                    if evt.error_code or evt.error_message:
+                        raise ExternalServiceError(
+                            evt.error_message or f"ADK model call failed ({evt.error_code})",
+                            details={"model": active_model, "error_code": evt.error_code},
                         )
-                        continue
+                    if evt.usage_metadata:
+                        token_usage = {
+                            "prompt_tokens": int(evt.usage_metadata.prompt_token_count or 0),
+                            "completion_tokens": int(evt.usage_metadata.candidates_token_count or 0),
+                            "total_tokens": int(evt.usage_metadata.total_token_count or 0),
+                        }
 
-                    # Non-partial terminal LLM event
-                    if not saw_partial_text:
-                        if ttft_ms is None:
-                            ttft_ms = round((time.perf_counter() - gen_started) * 1000.0, 2)
-                        collected_parts.append(answer_delta)
-                        yield _adk_sse_event(
-                            ctx,
-                            synth_agent.name,
-                            SSEEvent(event="token", data={"delta": answer_delta}),
+                    if evt.content and evt.content.parts:
+                        # Filter out internal reasoning thoughts (part.thought == True)
+                        answer_delta = "".join(
+                            p.text
+                            for p in evt.content.parts
+                            if p.text and not getattr(p, "thought", False)
                         )
-                    final_text = answer_delta
+                        if answer_delta:
+                            if evt.partial:
+                                saw_partial_text = True
+                                emitted_any_output = True
+                                if ttft_ms is None:
+                                    ttft_ms = round((time.perf_counter() - gen_started) * 1000.0, 2)
+                                collected_parts.append(answer_delta)
+                                yield _adk_sse_event(
+                                    ctx,
+                                    candidate_agent.name,
+                                    SSEEvent(event="token", data={"delta": answer_delta}),
+                                )
+                                continue
 
-            # Re-yield ADK terminal non-partial event cleanly (strip custom_metadata so runner appends session history)
-            if not evt.partial:
-                yield evt
+                            # Non-partial terminal LLM event
+                            if not saw_partial_text:
+                                emitted_any_output = True
+                                if ttft_ms is None:
+                                    ttft_ms = round((time.perf_counter() - gen_started) * 1000.0, 2)
+                                collected_parts.append(answer_delta)
+                                yield _adk_sse_event(
+                                    ctx,
+                                    candidate_agent.name,
+                                    SSEEvent(event="token", data={"delta": answer_delta}),
+                                )
+                            final_text = answer_delta
+
+                    # Re-yield ADK terminal non-partial event cleanly (strip custom_metadata so runner appends session history)
+                    if not evt.partial:
+                        yield evt
+                break
+            except Exception as exc:
+                if (
+                    emitted_any_output
+                    or attempt_idx >= len(candidates)
+                    or not _is_transient_synthesis_error(exc)
+                ):
+                    raise
+                logger.warning(
+                    "Transient synthesis error on %s (attempt %d/%d): %s. Recovering...",
+                    candidate_model,
+                    attempt_idx,
+                    len(candidates),
+                    exc,
+                )
+                if candidate_agent is synth_agent and (attempt_idx == len(candidates) or candidates[attempt_idx][0] is synth_agent):
+                    await asyncio.sleep(1.0)
 
         generation_ms = round((time.perf_counter() - gen_started) * 1000.0, 2)
         assistant_response = final_text or "".join(collected_parts)
@@ -702,23 +852,56 @@ def _build_litellm_model(model_id: str, settings: Settings) -> LiteLlm:
     return LiteLlm(**kwargs)
 
 
+def _build_gemini_model(
+    model_id: str, settings: Settings, *, retry_attempts: int = 1
+) -> Gemini:
+    retry_options = types.HttpRetryOptions(
+        attempts=retry_attempts,
+        initial_delay=0.5,
+        max_delay=2.0,
+        http_status_codes=[408, 429, 500, 502, 503, 504],
+    )
+    api_key = settings.gemini_api_key.strip()
+    if api_key and api_key not in {"replace_with_your_gemini_api_key", "your-api-key-here"}:
+        return Gemini(
+            model=model_id,
+            client_kwargs={"api_key": api_key},
+            retry_options=retry_options,
+        )
+    return Gemini(model=model_id, retry_options=retry_options)
+
+
 def build_adk_orchestrator(
     *,
     groq: GroqService,
     search: HybridSearchService,
     live_eval: LiveEvalService,
     settings: Settings,
+    gemini: GeminiService | None = None,
     primary_llm: BaseLlm | None = None,
     vision_llm: BaseLlm | None = None,
+    gemini_primary_llm: BaseLlm | None = None,
+    gemini_vision_llm: BaseLlm | None = None,
+    gemini_fallback_llm: BaseLlm | None = None,
 ) -> MultimodalRagOrchestrator:
     """Construct the compiled Google ADK multi-agent pipeline."""
     text_llm = primary_llm or _build_litellm_model(settings.groq_primary_model, settings)
     multimodal_llm = vision_llm or _build_litellm_model(settings.groq_vision_model, settings)
+    g_text_llm = gemini_primary_llm or _build_gemini_model(
+        settings.gemini_primary_model, settings, retry_attempts=1
+    )
+    g_vision_llm = gemini_vision_llm or _build_gemini_model(
+        settings.gemini_vision_model, settings, retry_attempts=1
+    )
+    g_fallback_llm = gemini_fallback_llm or _build_gemini_model(
+        settings.gemini_fast_model, settings, retry_attempts=2
+    )
+    gemini_gen_config = types.GenerateContentConfig(temperature=0.2, max_output_tokens=2048)
 
     text_llm_agent = LlmAgent(
         name="text_synthesis_agent",
         model=text_llm,
-        description="Primary reasoning & citation-grounded synthesis agent.",
+        description="Primary reasoning & citation-grounded synthesis agent (Groq).",
         instruction="Synthesize accurate, cited answers from the retrieved context.",
         include_contents="none",
         before_model_callback=_prepare_synthesis_request,
@@ -726,8 +909,35 @@ def build_adk_orchestrator(
     vision_llm_agent = LlmAgent(
         name="vision_synthesis_agent",
         model=multimodal_llm,
-        description="Multimodal vision + document synthesis agent.",
+        description="Multimodal vision + document synthesis agent (Groq).",
         instruction="Synthesize accurate answers combining attached images and retrieved context.",
+        include_contents="none",
+        before_model_callback=_prepare_synthesis_request,
+    )
+    gemini_text_llm_agent = LlmAgent(
+        name="gemini_text_synthesis_agent",
+        model=g_text_llm,
+        description="Primary reasoning & citation-grounded synthesis agent (Gemini).",
+        instruction="Synthesize accurate, cited answers from the retrieved context.",
+        generate_content_config=gemini_gen_config,
+        include_contents="none",
+        before_model_callback=_prepare_synthesis_request,
+    )
+    gemini_vision_llm_agent = LlmAgent(
+        name="gemini_vision_synthesis_agent",
+        model=g_vision_llm,
+        description="Multimodal vision + document synthesis agent (Gemini).",
+        instruction="Synthesize accurate answers combining attached images and retrieved context.",
+        generate_content_config=gemini_gen_config,
+        include_contents="none",
+        before_model_callback=_prepare_synthesis_request,
+    )
+    gemini_fallback_llm_agent = LlmAgent(
+        name="gemini_fallback_synthesis_agent",
+        model=g_fallback_llm,
+        description="Fast failover synthesis agent when primary Gemini hits transient load spikes.",
+        instruction="Synthesize accurate, cited answers combining retrieved context and any images.",
+        generate_content_config=gemini_gen_config,
         include_contents="none",
         before_model_callback=_prepare_synthesis_request,
     )
@@ -735,11 +945,14 @@ def build_adk_orchestrator(
     return MultimodalRagOrchestrator(
         guardrail_agent=GuardrailAgent(groq=groq, settings=settings),
         blocked_agent=BlockedResponseAgent(settings=settings),
-        vision_agent=VisionAnalysisAgent(groq=groq),
-        router_agent=RouterAgent(groq=groq, settings=settings),
+        vision_agent=VisionAnalysisAgent(groq=groq, gemini=gemini),
+        router_agent=RouterAgent(groq=groq, gemini=gemini, settings=settings),
         retrieval_agent=HybridRetrievalAgent(search=search),
         text_llm_agent=text_llm_agent,
         vision_llm_agent=vision_llm_agent,
+        gemini_text_llm_agent=gemini_text_llm_agent,
+        gemini_vision_llm_agent=gemini_vision_llm_agent,
+        gemini_fallback_llm_agent=gemini_fallback_llm_agent,
         live_eval_agent=LiveEvalAgent(live_eval=live_eval),
         settings=settings,
     )

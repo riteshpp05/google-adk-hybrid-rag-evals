@@ -6,6 +6,7 @@ import type {
   DocumentIngestResponse,
   DocumentOut,
   ImageAttachmentIn,
+  LlmProvider,
   SSEEventHandler,
 } from "../types/api";
 
@@ -107,6 +108,7 @@ export async function streamChat(
     message: string;
     images: ImageAttachmentIn[];
     attachments: AttachmentSummary[];
+    llm_provider?: LlmProvider;
   },
   handlers: SSEEventHandler,
   signal: AbortSignal

@@ -43,13 +43,13 @@ test.describe("Multimodal RAG Chat & Eval Inspector E2E", () => {
     const assistantMessage = page.getByTestId("assistant-message").first();
     await expect(assistantMessage).toBeVisible({ timeout: 30_000 });
 
-    // Wait for streaming completion and citation badge or response text
-    await expect(assistantMessage).toContainText(/gpt-oss-120b/i, { timeout: 45_000 });
-    await expect(assistantMessage).toContainText(/60/);
+    // Wait for streaming completion (citation pill appears once tokens stream cleanly)
+    const firstCitation = page.getByTestId("citation-pill-1");
+    await expect(firstCitation).toBeVisible({ timeout: 45_000 });
+    await expect(assistantMessage).toContainText(/gpt-oss-120b/i, { timeout: 15_000 });
+    await expect(assistantMessage).toContainText(/60/, { timeout: 15_000 });
 
     // 4. Verify clickable citation pill & citation preview modal
-    const firstCitation = page.getByTestId("citation-pill-1");
-    await expect(firstCitation).toBeVisible({ timeout: 15_000 });
     await firstCitation.click();
 
     const citationModal = page.getByTestId("citation-modal");
@@ -67,6 +67,29 @@ test.describe("Multimodal RAG Chat & Eval Inspector E2E", () => {
     await expect(page.getByTestId("inspector-ttft")).toContainText("ms");
     await expect(page.getByTestId("inspector-chunk-1")).toBeVisible();
     await expect(page.getByTestId("inspector-faithfulness")).not.toHaveText("N/A", {
+      timeout: 20_000,
+    });
+  });
+
+  test("switches provider to Gemini and verifies active Gemini model in Inspector", async ({
+    page,
+  }) => {
+    await page.goto("/");
+
+    const geminiBtn = page.getByTestId("provider-gemini-btn");
+    await expect(geminiBtn).toBeVisible();
+    await geminiBtn.click();
+    await expect(geminiBtn).toHaveAttribute("aria-pressed", "true");
+
+    await page.getByTestId("chat-input").fill("What is 2 + 2? Answer with just the number 4.");
+    await page.getByTestId("send-message-btn").click();
+
+    const assistantMessage = page.getByTestId("assistant-message").first();
+    await expect(assistantMessage).toBeVisible({ timeout: 30_000 });
+    await expect(assistantMessage).toContainText(/4/, { timeout: 45_000 });
+
+    await page.getByTestId("inspect-message-btn").first().click();
+    await expect(page.getByTestId("inspector-active-model")).toContainText(/gemini-3\.5-flash/i, {
       timeout: 20_000,
     });
   });

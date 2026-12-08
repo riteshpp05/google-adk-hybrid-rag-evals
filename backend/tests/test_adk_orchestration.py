@@ -246,3 +246,227 @@ async def test_adk_routes_images_to_vision_llm_agent(test_settings) -> None:
     assert any(p.inline_data is not None for p in user_parts)
     groq.analyze_images.assert_awaited_once()
     search.search.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_adk_gemini_provider_routes_and_synthesizes(test_settings) -> None:
+    doc_id = uuid4()
+    chunk_id = uuid4()
+    chunk = RetrievedChunkTelemetry(
+        index=1,
+        chunk_id=chunk_id,
+        document_id=doc_id,
+        filename="policy.pdf",
+        page_number=2,
+        chunk_index=1,
+        content="Gemini routing uses gemini-3.5-flash-lite and synthesis uses gemini-3.5-flash.",
+        vector_similarity=0.91,
+        vector_rank=1,
+        fts_score=0.6,
+        fts_rank=1,
+        rrf_score=0.033,
+    )
+    citation = CitationItem(
+        index=1,
+        chunk_id=chunk_id,
+        document_id=doc_id,
+        filename="policy.pdf",
+        page_number=2,
+        chunk_index=1,
+        excerpt="Gemini routing uses gemini-3.5-flash-lite.",
+        rrf_score=0.033,
+        vector_similarity=0.91,
+        fts_score=0.6,
+    )
+
+    groq = MagicMock()
+    groq.check_prompt_guard = AsyncMock(return_value=(0.01, False))
+    groq.route_and_rewrite = AsyncMock()
+
+    gemini = MagicMock()
+    gemini.route_and_rewrite = AsyncMock(
+        return_value=RouteDecision(
+            intent="rag_qa",
+            rewritten_query="gemini routing synthesis models",
+            rationale="Document question routed via Gemini.",
+        )
+    )
+
+    search = MagicMock()
+    search.search = AsyncMock(
+        return_value=([chunk], [citation], {"embedding_ms": 6.0, "retrieval_ms": 4.0})
+    )
+    live_eval = MagicMock()
+    live_eval.score_faithfulness = AsyncMock(
+        return_value=FaithfulnessResult(
+            score=1.0,
+            reason="Supported by [1].",
+            supported_claims=1,
+            total_claims=1,
+        )
+    )
+
+    groq_primary_llm = _StubAdkLlm(model="stub-groq")
+    gemini_primary_llm = _StubAdkLlm(model="stub-gemini", chunks=["Gemini answer [1]."])
+    stub_vision = _StubAdkLlm(model="stub-vision")
+    orchestrator = build_adk_orchestrator(
+        groq=groq,
+        gemini=gemini,
+        search=search,
+        live_eval=live_eval,
+        settings=test_settings,
+        primary_llm=groq_primary_llm,
+        vision_llm=stub_vision,
+        gemini_primary_llm=gemini_primary_llm,
+        gemini_vision_llm=stub_vision,
+    )
+    runtime = AdkChatRuntime(orchestrator)
+
+    answer, citations, trace, emitted = await runtime.run_turn(
+        conversation_id=uuid4(),
+        user_message="Which Gemini models are configured?",
+        history=[],
+        images=[],
+        has_documents=True,
+        llm_provider="gemini",
+    )
+
+    assert answer == "Gemini answer [1]."
+    assert len(citations) == 1
+    assert trace.active_model == test_settings.gemini_primary_model
+    assert trace.router_model == test_settings.gemini_fast_model
+    assert len(gemini_primary_llm.seen_requests) == 1
+    assert groq_primary_llm.seen_requests == []
+    gemini.route_and_rewrite.assert_awaited_once()
+    groq.route_and_rewrite.assert_not_awaited()
+    assert live_eval.score_faithfulness.call_args.kwargs["llm_provider"] == "gemini"
+    assert any(e.event == "routing" and e.data["active_model"] == test_settings.gemini_primary_model for e in emitted)
+
+
+@pytest.mark.asyncio
+async def test_adk_gemini_routes_images_and_skips_unconfigured_guardrail(test_settings) -> None:
+    no_groq_settings = test_settings.model_copy(update={"groq_api_key": ""})
+    from app.core.exceptions import ConfigurationError
+
+    groq = MagicMock()
+    groq.check_prompt_guard = AsyncMock(side_effect=ConfigurationError("GROQ_API_KEY not set"))
+    groq.analyze_images = AsyncMock()
+
+    gemini = MagicMock()
+    gemini.analyze_images = AsyncMock(return_value="OCR: Bajaj AUM 28,450 Cr.")
+    gemini.route_and_rewrite = AsyncMock(
+        return_value=RouteDecision(
+            intent="vision_qa",
+            rewritten_query="Bajaj AUM chart",
+            rationale="Image-only turn on Gemini.",
+        )
+    )
+
+    search = MagicMock()
+    search.search = AsyncMock()
+    live_eval = MagicMock()
+    live_eval.score_faithfulness = AsyncMock(
+        return_value=FaithfulnessResult(score=1.0, reason="Verified.", supported_claims=1, total_claims=1)
+    )
+
+    gemini_text_llm = _StubAdkLlm(model="stub-gemini-text")
+    gemini_vision_llm = _StubAdkLlm(model="stub-gemini-vision", chunks=["AUM is 28,450 Cr."])
+    stub_groq_llm = _StubAdkLlm(model="stub-groq")
+    orchestrator = build_adk_orchestrator(
+        groq=groq,
+        gemini=gemini,
+        search=search,
+        live_eval=live_eval,
+        settings=no_groq_settings,
+        primary_llm=stub_groq_llm,
+        vision_llm=stub_groq_llm,
+        gemini_primary_llm=gemini_text_llm,
+        gemini_vision_llm=gemini_vision_llm,
+    )
+    runtime = AdkChatRuntime(orchestrator)
+
+    img = ImageAttachmentIn(
+        filename="aum.png",
+        mime_type="image/png",
+        data_base64="iVBORw0KGgo=",
+    )
+    answer, _, trace, _ = await runtime.run_turn(
+        conversation_id=uuid4(),
+        user_message="Read the AUM value.",
+        history=[],
+        images=[img],
+        has_documents=False,
+        llm_provider="gemini",
+    )
+
+    assert answer == "AUM is 28,450 Cr."
+    assert trace.guardrail_flagged is False
+    assert trace.active_model == no_groq_settings.gemini_vision_model
+    assert len(gemini_vision_llm.seen_requests) == 1
+    assert gemini_text_llm.seen_requests == []
+    gemini.analyze_images.assert_awaited_once()
+    groq.analyze_images.assert_not_awaited()
+
+
+class _Failing503AdkLlm(BaseLlm):
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        del llm_request, stream
+        if False:  # pragma: no cover - makes this an async generator
+            yield LlmResponse()
+        raise RuntimeError("503 UNAVAILABLE: This model is currently experiencing high demand.")
+
+
+@pytest.mark.asyncio
+async def test_adk_gemini_fails_over_to_fast_model_on_503(test_settings) -> None:
+    groq = MagicMock()
+    groq.check_prompt_guard = AsyncMock(return_value=(0.01, False))
+
+    gemini = MagicMock()
+    gemini.route_and_rewrite = AsyncMock(
+        return_value=RouteDecision(
+            intent="direct_chat",
+            rewritten_query="2 + 2",
+            rationale="Direct math query.",
+        )
+    )
+
+    search = MagicMock()
+    search.search = AsyncMock()
+    live_eval = MagicMock()
+    live_eval.score_faithfulness = AsyncMock(
+        return_value=FaithfulnessResult(score=1.0, reason="Verified.", supported_claims=1, total_claims=1)
+    )
+
+    failing_primary = _Failing503AdkLlm(model="stub-gemini-503")
+    fast_fallback = _StubAdkLlm(model="stub-gemini-fast", chunks=["4"])
+    stub = _StubAdkLlm(model="stub")
+    orchestrator = build_adk_orchestrator(
+        groq=groq,
+        gemini=gemini,
+        search=search,
+        live_eval=live_eval,
+        settings=test_settings,
+        primary_llm=stub,
+        vision_llm=stub,
+        gemini_primary_llm=failing_primary,
+        gemini_vision_llm=stub,
+        gemini_fallback_llm=fast_fallback,
+    )
+    runtime = AdkChatRuntime(orchestrator)
+
+    answer, _, trace, emitted = await runtime.run_turn(
+        conversation_id=uuid4(),
+        user_message="What is 2 + 2?",
+        history=[],
+        images=[],
+        has_documents=False,
+        llm_provider="gemini",
+    )
+
+    assert answer == "4"
+    assert trace.active_model == test_settings.gemini_fast_model
+    assert len(fast_fallback.seen_requests) == 1
+    routing_events = [e for e in emitted if e.event == "routing"]
+    assert routing_events[-1].data["active_model"] == test_settings.gemini_fast_model

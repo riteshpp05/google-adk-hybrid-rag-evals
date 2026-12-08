@@ -2,7 +2,7 @@ import { ArrowUp, FileText, Loader2, Mic, Paperclip, Square, Upload, X } from "l
 import { useCallback, useRef, useState } from "react";
 import { ingestDocument } from "../api/client";
 import { useAudioRecorder } from "../hooks/useAudioRecorder";
-import type { AttachmentSummary, ImageAttachmentIn } from "../types/api";
+import type { AttachmentSummary, ImageAttachmentIn, LlmProvider } from "../types/api";
 import { VoiceRecorderBar } from "./VoiceRecorderBar";
 
 interface PendingImage extends ImageAttachmentIn {
@@ -11,6 +11,8 @@ interface PendingImage extends ImageAttachmentIn {
 
 interface MultimodalComposerProps {
   isStreaming: boolean;
+  provider: LlmProvider;
+  onProviderChange: (provider: LlmProvider) => void;
   ensureConversationId: () => Promise<string>;
   onDocumentIndexed: () => void;
   onSend: (payload: {
@@ -36,6 +38,8 @@ async function fileToBase64(file: File): Promise<{ base64: string; dataUrl: stri
 
 export function MultimodalComposer({
   isStreaming,
+  provider,
+  onProviderChange,
   ensureConversationId,
   onDocumentIndexed,
   onSend,
@@ -293,28 +297,56 @@ export function MultimodalComposer({
             </button>
           </div>
 
-          {isStreaming ? (
-            <button
-              type="button"
-              data-testid="stop-stream-btn"
-              onClick={onStop}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-zinc-900 text-white transition hover:bg-zinc-800"
-              title="Stop generating"
+          <div className="flex items-center gap-2">
+            <div
+              role="group"
+              aria-label="LLM provider"
+              className="inline-flex items-center rounded-lg border border-zinc-200/90 bg-zinc-50 p-0.5 text-[11px] font-medium"
             >
-              <Square className="h-3 w-3 fill-current" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              data-testid="send-message-btn"
-              onClick={handleSubmit}
-              disabled={!text.trim() || isUploading}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-zinc-900 text-white transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:bg-zinc-100 disabled:text-zinc-400"
-              title="Send message"
-            >
-              <ArrowUp className="h-4 w-4" strokeWidth={1.75} />
-            </button>
-          )}
+              {(["groq", "gemini"] as const).map((option) => {
+                const active = provider === option;
+                return (
+                  <button
+                    key={option}
+                    type="button"
+                    data-testid={`provider-${option}-btn`}
+                    aria-pressed={active}
+                    onClick={() => onProviderChange(option)}
+                    className={`rounded-md px-2 py-1 transition ${
+                      active
+                        ? "bg-white text-zinc-900 shadow-xs"
+                        : "text-zinc-500 hover:text-zinc-900"
+                    }`}
+                  >
+                    {option === "groq" ? "Groq" : "Gemini"}
+                  </button>
+                );
+              })}
+            </div>
+
+            {isStreaming ? (
+              <button
+                type="button"
+                data-testid="stop-stream-btn"
+                onClick={onStop}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-zinc-900 text-white transition hover:bg-zinc-800"
+                title="Stop generating"
+              >
+                <Square className="h-3 w-3 fill-current" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="send-message-btn"
+                onClick={handleSubmit}
+                disabled={!text.trim() || isUploading}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-zinc-900 text-white transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:bg-zinc-100 disabled:text-zinc-400"
+                title="Send message"
+              >
+                <ArrowUp className="h-4 w-4" strokeWidth={1.75} />
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

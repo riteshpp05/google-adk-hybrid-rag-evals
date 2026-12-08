@@ -88,6 +88,8 @@ async def stream_chat(
         attachments=stored_attachments,
     )
 
+    provider = payload.llm_provider or container.settings.default_llm_provider
+
     async def event_stream():
         final_state: dict[str, object] = {}
         try:
@@ -98,6 +100,7 @@ async def stream_chat(
                 images=payload.images,
                 has_documents=has_documents,
                 top_k=payload.top_k,
+                llm_provider=provider,
                 request_id=request_id,
             ):
                 if sse_evt is not None:

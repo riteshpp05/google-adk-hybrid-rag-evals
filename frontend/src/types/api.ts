@@ -1,4 +1,5 @@
 export type AttachmentKind = "image" | "pdf" | "text" | "audio";
+export type LlmProvider = "groq" | "gemini";
 
 export interface ImageAttachmentIn {
   filename: string;

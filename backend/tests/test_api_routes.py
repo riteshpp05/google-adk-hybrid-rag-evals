@@ -69,6 +69,15 @@ def _build_test_app(test_settings) -> FastAPI:
     )
     groq.transcribe_audio = AsyncMock(return_value="transcribed voice test")
 
+    gemini = MagicMock()
+    gemini.route_and_rewrite = AsyncMock(
+        return_value=RouteDecision(
+            intent="direct_chat",
+            rewritten_query="hello",
+            rationale="Greeting",
+        )
+    )
+
     search = MagicMock()
     search.search = AsyncMock(return_value=([], [], {}))
 
@@ -89,11 +98,14 @@ def _build_test_app(test_settings) -> FastAPI:
     stub_llm = _RouteTestLlm(model="stub-primary")
     orchestrator = build_adk_orchestrator(
         groq=groq,
+        gemini=gemini,
         search=search,
         live_eval=live_eval,
         settings=test_settings,
         primary_llm=stub_llm,
         vision_llm=stub_llm,
+        gemini_primary_llm=stub_llm,
+        gemini_vision_llm=stub_llm,
     )
     adk_runtime = AdkChatRuntime(orchestrator)
 
@@ -102,6 +114,7 @@ def _build_test_app(test_settings) -> FastAPI:
         db=db,
         embeddings=embeddings,
         groq=groq,
+        gemini=gemini,
         search=search,
         ingestion=MagicMock(),
         persistence=persistence,
@@ -121,6 +134,8 @@ async def test_health_and_audio_routes(test_settings) -> None:
         body = health_res.json()
         assert body["status"] == "ok"
         assert body["pgvector_enabled"] is True
+        assert "gemini_primary" in body["models"]
+        assert body["providers"]["groq"] is True
 
         audio_res = await client.post(
             "/api/v1/audio/transcribe",
@@ -148,4 +163,21 @@ async def test_chat_stream_sse_emits_expected_events(test_settings) -> None:
         assert "event: token" in raw
         assert "Hello " in raw
         assert "event: eval" in raw
+        assert "event: done" in raw
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_sse_supports_gemini_provider(test_settings) -> None:
+    app = _build_test_app(test_settings)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.post(
+            "/api/v1/chat/stream",
+            json={"message": "Say hello", "llm_provider": "gemini"},
+        )
+        assert res.status_code == 200
+        raw = res.text
+        assert "event: routing" in raw
+        assert test_settings.gemini_primary_model in raw
+        assert "Hello " in raw
         assert "event: done" in raw

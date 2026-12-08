@@ -7,7 +7,7 @@ import { MultimodalComposer } from "./components/MultimodalComposer";
 import { Sidebar } from "./components/Sidebar";
 import { useChatStream } from "./hooks/useChatStream";
 import { useConversations } from "./hooks/useConversations";
-import type { CitationItem } from "./types/api";
+import type { CitationItem, LlmProvider } from "./types/api";
 
 export function App() {
   const {
@@ -31,6 +31,7 @@ export function App() {
   const [inspectedMessageId, setInspectedMessageId] = useState<string | null>(null);
   const [activeCitation, setActiveCitation] = useState<CitationItem | null>(null);
   const [highlightedChunkId, setHighlightedChunkId] = useState<string | null>(null);
+  const [provider, setProvider] = useState<LlmProvider>("groq");
 
   const { isStreaming, sendMessage, stopStream } = useChatStream(
     setMessages,
@@ -127,6 +128,7 @@ export function App() {
               message: prompt,
               images: [],
               attachments: [],
+              llmProvider: provider,
               onConversationCreated: setActiveConversationId,
               onComplete: (convId) => refreshSidebar(convId),
             })
@@ -135,6 +137,8 @@ export function App() {
 
         <MultimodalComposer
           isStreaming={isStreaming}
+          provider={provider}
+          onProviderChange={setProvider}
           ensureConversationId={() => ensureActiveConversationId("Document Session")}
           onDocumentIndexed={() => refreshSidebar(activeConversationId)}
           onSend={({ message, images, attachments }) =>
@@ -143,6 +147,7 @@ export function App() {
               message,
               images,
               attachments,
+              llmProvider: provider,
               onConversationCreated: setActiveConversationId,
               onComplete: (convId) => refreshSidebar(convId),
             })

@@ -45,6 +45,7 @@ class AdkChatRuntime:
         images: list[ImageAttachmentIn],
         has_documents: bool,
         top_k: int | None = None,
+        llm_provider: str = "groq",
         request_id: UUID | None = None,
     ) -> AsyncIterator[tuple[SSEEvent | None, dict[str, object] | None]]:
         """Execute one ADK turn with StreamingMode.SSE, yielding SSEEvents and final state."""
@@ -60,6 +61,7 @@ class AdkChatRuntime:
                 images=images,
                 has_documents=has_documents,
                 top_k=top_k,
+                llm_provider=llm_provider,
                 request_id=req_id,
             ),
         )
@@ -110,6 +112,7 @@ class AdkChatRuntime:
         images: list[ImageAttachmentIn],
         has_documents: bool,
         top_k: int | None = None,
+        llm_provider: str = "groq",
         request_id: UUID | None = None,
     ) -> tuple[str, list[CitationItem], EvalTracePayload, list[SSEEvent]]:
         """Execute a complete ADK turn and return final response, citations, trace, and emitted SSE events."""
@@ -122,6 +125,7 @@ class AdkChatRuntime:
             images=images,
             has_documents=has_documents,
             top_k=top_k,
+            llm_provider=llm_provider,
             request_id=request_id,
         ):
             if sse_evt is not None:

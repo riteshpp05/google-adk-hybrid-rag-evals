@@ -4,6 +4,7 @@ import logging
 from app.core.config import Settings
 from app.schemas.chat import RetrievedChunkTelemetry
 from app.schemas.eval import FaithfulnessResult
+from app.services.gemini_client import GeminiService
 from app.services.groq_client import GroqService
 
 logger = logging.getLogger(__name__)
@@ -12,8 +13,14 @@ logger = logging.getLogger(__name__)
 class LiveEvalService:
     """Computes real-time faithfulness scores for the Architecture & Eval Inspector."""
 
-    def __init__(self, groq: GroqService, settings: Settings) -> None:
+    def __init__(
+        self,
+        groq: GroqService,
+        settings: Settings,
+        gemini: GeminiService | None = None,
+    ) -> None:
         self._groq = groq
+        self._gemini = gemini
         self._settings = settings
 
     async def score_faithfulness(
@@ -24,6 +31,7 @@ class LiveEvalService:
         retrieved_chunks: list[RetrievedChunkTelemetry],
         visual_context: str = "",
         guardrail_flagged: bool = False,
+        llm_provider: str = "groq",
     ) -> FaithfulnessResult | None:
         """Evaluate claim-level groundedness against retrieved chunks & visual evidence."""
         if guardrail_flagged:
@@ -65,12 +73,20 @@ class LiveEvalService:
         )
 
         try:
-            parsed = await self._groq.complete_json(
-                model=self._settings.groq_router_model,
-                system_prompt=system_prompt,
-                user_prompt=user_payload,
-                max_completion_tokens=1024,
-            )
+            if llm_provider == "gemini" and self._gemini is not None:
+                parsed = await self._gemini.complete_json(
+                    model=self._settings.gemini_fast_model,
+                    system_prompt=system_prompt,
+                    user_prompt=user_payload,
+                    max_completion_tokens=1024,
+                )
+            else:
+                parsed = await self._groq.complete_json(
+                    model=self._settings.groq_router_model,
+                    system_prompt=system_prompt,
+                    user_prompt=user_payload,
+                    max_completion_tokens=1024,
+                )
             total_claims = max(0, int(parsed.get("total_claims", 1)))
             supported_claims = max(0, min(total_claims, int(parsed.get("supported_claims", total_claims))))
             raw_score = parsed.get("score")

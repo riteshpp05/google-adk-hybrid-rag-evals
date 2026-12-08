@@ -5,6 +5,7 @@ import type {
   ChatMessage,
   EvalTracePayload,
   ImageAttachmentIn,
+  LlmProvider,
 } from "../types/api";
 
 interface SendMessageArgs {
@@ -12,6 +13,7 @@ interface SendMessageArgs {
   message: string;
   images: ImageAttachmentIn[];
   attachments: AttachmentSummary[];
+  llmProvider?: LlmProvider;
   onConversationCreated: (conversationId: string) => void;
   onComplete: (conversationId: string) => void;
 }
@@ -39,6 +41,7 @@ export function useChatStream(
       message,
       images,
       attachments,
+      llmProvider,
       onConversationCreated,
       onComplete,
     }: SendMessageArgs) => {
@@ -117,6 +120,7 @@ export function useChatStream(
             message,
             images,
             attachments,
+            llm_provider: llmProvider,
           },
           {
             onStatus: (data) => {

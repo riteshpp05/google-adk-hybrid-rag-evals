@@ -71,6 +71,82 @@ class RouteDecision:
     rationale: str
 
 
+def build_router_prompts(
+    *,
+    user_query: str,
+    history: list[dict[str, str]],
+    has_images: bool,
+    has_documents: bool,
+    visual_context: str = "",
+) -> tuple[str, str]:
+    """Build consistent system/user prompts for intent routing across providers."""
+    recent_turns = "\n".join(
+        f"{m['role'].upper()}: {m['content'][:400]}" for m in history[-4:]
+    )
+    system_prompt = (
+        "You are a fast query router and retrieval query rewriter for an enterprise Multimodal RAG assistant.\n"
+        "Return STRICT JSON with keys: intent, rewritten_query, rationale.\n"
+        "Allowed intent values:\n"
+        '- "rag_qa": when documents exist in the knowledge base and the user asks about uploaded documents, '
+        "facts, specs, policies, codebases, or anything that could benefit from knowledge-base retrieval.\n"
+        '- "vision_qa": when images are attached and no external document retrieval is needed.\n'
+        '- "direct_chat": purely conversational greetings, general programming/math questions unrelated to indexed documents, '
+        "or when no documents exist and no images are attached.\n"
+        "For rewritten_query: resolve pronouns from recent history and expand key entities/acronyms into a concise "
+        "standalone search string optimized for both dense vector and BM25/tsvector keyword retrieval."
+    )
+    user_payload = json.dumps(
+        {
+            "query": user_query,
+            "has_images": has_images,
+            "has_indexed_documents": has_documents,
+            "visual_context_preview": visual_context[:500] if visual_context else "",
+            "recent_history": recent_turns,
+        }
+    )
+    return system_prompt, user_payload
+
+
+def fallback_route_decision(
+    *,
+    user_query: str,
+    has_images: bool,
+    has_documents: bool,
+    rationale: str = "Fallback route applied after router JSON failure.",
+) -> RouteDecision:
+    fallback_intent: Literal["rag_qa", "direct_chat", "vision_qa"] = (
+        "rag_qa" if has_documents else ("vision_qa" if has_images else "direct_chat")
+    )
+    return RouteDecision(
+        intent=fallback_intent,
+        rewritten_query=user_query,
+        rationale=rationale,
+    )
+
+
+def normalize_route_decision(
+    *,
+    parsed: dict[str, Any],
+    user_query: str,
+    has_images: bool,
+    has_documents: bool,
+) -> RouteDecision:
+    """Validate and normalize parsed router JSON into a RouteDecision."""
+    raw_intent = str(parsed.get("intent", "")).strip()
+    if raw_intent not in {"rag_qa", "direct_chat", "vision_qa"}:
+        raw_intent = "rag_qa" if has_documents else ("vision_qa" if has_images else "direct_chat")
+    if raw_intent == "rag_qa" and not has_documents:
+        raw_intent = "vision_qa" if has_images else "direct_chat"
+
+    rewritten = str(parsed.get("rewritten_query") or user_query).strip() or user_query
+    rationale = str(parsed.get("rationale") or "").strip()
+    return RouteDecision(
+        intent=raw_intent,  # type: ignore[arg-type]
+        rewritten_query=rewritten,
+        rationale=rationale,
+    )
+
+
 class GroqService:
     """Async Groq API client orchestrating reasoning, routing, vision, STT, and guardrails."""
 
@@ -230,29 +306,12 @@ class GroqService:
         client = self._get_client()
         retrying = self._make_retry_decorator()
 
-        recent_turns = "\n".join(
-            f"{m['role'].upper()}: {m['content'][:400]}" for m in history[-4:]
-        )
-        system_prompt = (
-            "You are a fast query router and retrieval query rewriter for an enterprise Multimodal RAG assistant.\n"
-            "Return STRICT JSON with keys: intent, rewritten_query, rationale.\n"
-            "Allowed intent values:\n"
-            '- "rag_qa": when documents exist in the knowledge base and the user asks about uploaded documents, '
-            "facts, specs, policies, codebases, or anything that could benefit from knowledge-base retrieval.\n"
-            '- "vision_qa": when images are attached and no external document retrieval is needed.\n'
-            '- "direct_chat": purely conversational greetings, general programming/math questions unrelated to indexed documents, '
-            "or when no documents exist and no images are attached.\n"
-            "For rewritten_query: resolve pronouns from recent history and expand key entities/acronyms into a concise "
-            "standalone search string optimized for both dense vector and BM25/tsvector keyword retrieval."
-        )
-        user_payload = json.dumps(
-            {
-                "query": user_query,
-                "has_images": has_images,
-                "has_indexed_documents": has_documents,
-                "visual_context_preview": visual_context[:500] if visual_context else "",
-                "recent_history": recent_turns,
-            }
+        system_prompt, user_payload = build_router_prompts(
+            user_query=user_query,
+            history=history,
+            has_images=has_images,
+            has_documents=has_documents,
+            visual_context=visual_context,
         )
 
         @retrying
@@ -277,27 +336,17 @@ class GroqService:
             parsed = _extract_json_object(raw)
         except Exception as exc:
             logger.warning("Router fallback triggered due to error: %s", exc)
-            fallback_intent: Literal["rag_qa", "direct_chat", "vision_qa"] = (
-                "rag_qa" if has_documents else ("vision_qa" if has_images else "direct_chat")
-            )
-            return RouteDecision(
-                intent=fallback_intent,
-                rewritten_query=user_query,
-                rationale="Fallback route applied after router JSON failure.",
+            return fallback_route_decision(
+                user_query=user_query,
+                has_images=has_images,
+                has_documents=has_documents,
             )
 
-        raw_intent = str(parsed.get("intent", "")).strip()
-        if raw_intent not in {"rag_qa", "direct_chat", "vision_qa"}:
-            raw_intent = "rag_qa" if has_documents else ("vision_qa" if has_images else "direct_chat")
-        if raw_intent == "rag_qa" and not has_documents:
-            raw_intent = "vision_qa" if has_images else "direct_chat"
-
-        rewritten = str(parsed.get("rewritten_query") or user_query).strip() or user_query
-        rationale = str(parsed.get("rationale") or "").strip()
-        return RouteDecision(
-            intent=raw_intent,  # type: ignore[arg-type]
-            rewritten_query=rewritten,
-            rationale=rationale,
+        return normalize_route_decision(
+            parsed=parsed,
+            user_query=user_query,
+            has_images=has_images,
+            has_documents=has_documents,
         )
 
     async def complete_json(

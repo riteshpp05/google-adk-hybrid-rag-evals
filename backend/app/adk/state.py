@@ -24,6 +24,7 @@ STATE_GUARDRAIL_FLAGGED = "guardrail_flagged"
 STATE_VISUAL_CONTEXT = "visual_context"
 
 STATE_ROUTER_MODEL = "router_model"
+STATE_LLM_PROVIDER = "llm_provider"
 STATE_ROUTED_INTENT = "routed_intent"
 STATE_REWRITTEN_QUERY = "rewritten_query"
 STATE_ACTIVE_MODEL = "active_model"
@@ -49,6 +50,7 @@ def build_initial_session_state(
     images: list[ImageAttachmentIn],
     has_documents: bool,
     top_k: int | None = None,
+    llm_provider: str = "groq",
     request_id: UUID | None = None,
 ) -> dict[str, Any]:
     """Build JSON-serializable initial session.state for a single ADK turn."""
@@ -60,6 +62,7 @@ def build_initial_session_state(
         STATE_IMAGES: [img.model_dump(mode="json") for img in images],
         STATE_HAS_DOCUMENTS: has_documents,
         STATE_TOP_K: top_k,
+        STATE_LLM_PROVIDER: llm_provider,
         STATE_STARTED_AT: time.perf_counter(),
         STATE_CHUNKS: [],
         STATE_CITATIONS: [],
