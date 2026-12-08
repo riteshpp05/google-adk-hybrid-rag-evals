@@ -29,3 +29,5 @@ class HealthStatusResponse(BaseModel):
     embedding_model: str
     embedding_ready: bool
     models: dict[str, str]
+    providers: dict[str, bool] = {}
+    default_provider: str = "groq"

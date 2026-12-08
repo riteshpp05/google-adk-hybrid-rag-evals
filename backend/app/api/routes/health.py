@@ -37,5 +37,13 @@ async def health_check(
             "vision": settings.groq_vision_model,
             "stt": settings.groq_stt_model,
             "guardrail": settings.groq_guardrail_model,
+            "gemini_primary": settings.gemini_primary_model,
+            "gemini_fast": settings.gemini_fast_model,
+            "gemini_vision": settings.gemini_vision_model,
         },
+        providers={
+            "groq": bool(settings.groq_api_key.strip()),
+            "gemini": bool(settings.gemini_api_key.strip()),
+        },
+        default_provider=settings.default_llm_provider,
     )

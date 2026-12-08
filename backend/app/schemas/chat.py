@@ -41,6 +41,7 @@ class ChatStreamRequest(BaseModel):
     images: list[ImageAttachmentIn] = Field(default_factory=list, max_length=4)
     attachments: list[AttachmentSummary] = Field(default_factory=list, max_length=10)
     top_k: int | None = Field(default=None, ge=1, le=20)
+    llm_provider: Literal["groq", "gemini"] | None = None
 
     @field_validator("message")
     @classmethod

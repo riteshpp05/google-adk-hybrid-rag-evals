@@ -39,6 +39,14 @@ class Settings(BaseSettings):
     groq_max_retries: int = Field(default=3, ge=0, le=10)
     prompt_guard_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
 
+    # Google Gemini API & Multi-Provider Routing
+    gemini_api_key: str = Field(default="", repr=False)
+    gemini_primary_model: str = "gemini-3.5-flash"
+    gemini_fast_model: str = "gemini-3.5-flash-lite"
+    gemini_vision_model: str = "gemini-3.5-flash"
+    gemini_timeout_seconds: float = Field(default=60.0, gt=0.0)
+    default_llm_provider: str = Field(default="groq", pattern="^(groq|gemini)$")
+
     # Local Embeddings (FastEmbed)
     embedding_model: str = "BAAI/bge-m3"
     embedding_dim: int = Field(default=1024, ge=1)
