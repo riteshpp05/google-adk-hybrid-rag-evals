@@ -1,0 +1,23 @@
+# Environment & secrets
+.env
+.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.deepeval/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/playwright-report/
+frontend/test-results/
+
+# Local model caches & generated eval reports
+.cache/
+evals/reports/*.json
+evals/reports/*.md

@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "multimodal-rag-evals"
+version = "0.1.0"
+description = "Automated DeepEval evaluation pipeline and CI/CD quality gates for Multimodal RAG Chatbot"
+requires-python = ">=3.11"
+dependencies = [
+    "deepeval>=2.0.0",
+    "groq>=0.13.0",
+    "httpx>=0.28.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "python-dotenv>=1.0.0",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "rich>=13.9.0",
+]
+
+[tool.hatch.build.targets.wheel]
+only-include = ["__init__.py", "groq_judge.py", "report.py", "run_evals.py", "golden_dataset.json", "corpus"]
+
+[tool.hatch.build.targets.wheel.sources]
+"" = "evals"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["."]
+pythonpath = [".."]
+markers = [
+    "live_eval: runs full DeepEval suite against a live backend and Groq API",
+]

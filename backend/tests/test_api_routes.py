@@ -1,0 +1,151 @@
+from collections.abc import AsyncGenerator
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_request import LlmRequest
+from google.adk.models.llm_response import LlmResponse
+from google.genai import types
+
+from app.adk.agents import build_adk_orchestrator
+from app.adk.runner import AdkChatRuntime
+from app.api.dependencies import ServiceContainer
+from app.api.routes import audio, chat, documents, health
+from app.core.exceptions import register_exception_handlers
+from app.schemas.eval import FaithfulnessResult
+from app.services.groq_client import RouteDecision
+
+
+class _RouteTestLlm(BaseLlm):
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        del llm_request
+        if stream:
+            yield LlmResponse(
+                content=types.Content(role="model", parts=[types.Part.from_text(text="Hello ")]),
+                partial=True,
+            )
+            yield LlmResponse(
+                content=types.Content(role="model", parts=[types.Part.from_text(text="world!")]),
+                partial=True,
+            )
+        yield LlmResponse(
+            content=types.Content(role="model", parts=[types.Part.from_text(text="Hello world!")]),
+            partial=False,
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=12,
+                candidates_token_count=2,
+                total_token_count=14,
+            ),
+        )
+
+
+def _build_test_app(test_settings) -> FastAPI:
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(health.router)
+    app.include_router(chat.router)
+    app.include_router(documents.router)
+    app.include_router(audio.router)
+
+    db = MagicMock()
+    db.healthcheck = AsyncMock(return_value={"connected": True, "pgvector": True})
+
+    embeddings = MagicMock()
+    embeddings.is_ready = True
+
+    groq = MagicMock()
+    groq.check_prompt_guard = AsyncMock(return_value=(0.01, False))
+    groq.route_and_rewrite = AsyncMock(
+        return_value=RouteDecision(
+            intent="direct_chat",
+            rewritten_query="hello",
+            rationale="Greeting",
+        )
+    )
+    groq.transcribe_audio = AsyncMock(return_value="transcribed voice test")
+
+    search = MagicMock()
+    search.search = AsyncMock(return_value=([], [], {}))
+
+    live_eval = MagicMock()
+    live_eval.score_faithfulness = AsyncMock(
+        return_value=FaithfulnessResult(score=1.0, reason="OK", supported_claims=1, total_claims=1)
+    )
+
+    conv_id = uuid4()
+    msg_id = uuid4()
+    persistence = MagicMock()
+    persistence.ensure_conversation = AsyncMock(return_value=conv_id)
+    persistence.get_recent_history = AsyncMock(return_value=[])
+    persistence.has_accessible_documents = AsyncMock(return_value=False)
+    persistence.insert_message = AsyncMock(return_value=msg_id)
+    persistence.insert_eval_trace = AsyncMock()
+
+    stub_llm = _RouteTestLlm(model="stub-primary")
+    orchestrator = build_adk_orchestrator(
+        groq=groq,
+        search=search,
+        live_eval=live_eval,
+        settings=test_settings,
+        primary_llm=stub_llm,
+        vision_llm=stub_llm,
+    )
+    adk_runtime = AdkChatRuntime(orchestrator)
+
+    app.state.container = ServiceContainer(
+        settings=test_settings,
+        db=db,
+        embeddings=embeddings,
+        groq=groq,
+        search=search,
+        ingestion=MagicMock(),
+        persistence=persistence,
+        live_eval=live_eval,
+        adk_runtime=adk_runtime,
+    )
+    return app
+
+
+@pytest.mark.asyncio
+async def test_health_and_audio_routes(test_settings) -> None:
+    app = _build_test_app(test_settings)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        health_res = await client.get("/api/v1/health")
+        assert health_res.status_code == 200
+        body = health_res.json()
+        assert body["status"] == "ok"
+        assert body["pgvector_enabled"] is True
+
+        audio_res = await client.post(
+            "/api/v1/audio/transcribe",
+            files={"file": ("voice.webm", b"RIFF0000WAVE", "audio/webm")},
+        )
+        assert audio_res.status_code == 200
+        assert audio_res.json()["text"] == "transcribed voice test"
+        assert audio_res.json()["model"] == test_settings.groq_stt_model
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_sse_emits_expected_events(test_settings) -> None:
+    app = _build_test_app(test_settings)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.post(
+            "/api/v1/chat/stream",
+            json={"message": "Say hello"},
+        )
+        assert res.status_code == 200
+        assert res.headers["content-type"].startswith("text/event-stream")
+        raw = res.text
+        assert "event: guardrail" in raw
+        assert "event: routing" in raw
+        assert "event: token" in raw
+        assert "Hello " in raw
+        assert "event: eval" in raw
+        assert "event: done" in raw

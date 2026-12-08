@@ -1,0 +1,92 @@
+import json
+import logging
+
+from app.core.config import Settings
+from app.schemas.chat import RetrievedChunkTelemetry
+from app.schemas.eval import FaithfulnessResult
+from app.services.groq_client import GroqService
+
+logger = logging.getLogger(__name__)
+
+
+class LiveEvalService:
+    """Computes real-time faithfulness scores for the Architecture & Eval Inspector."""
+
+    def __init__(self, groq: GroqService, settings: Settings) -> None:
+        self._groq = groq
+        self._settings = settings
+
+    async def score_faithfulness(
+        self,
+        *,
+        user_query: str,
+        assistant_response: str,
+        retrieved_chunks: list[RetrievedChunkTelemetry],
+        visual_context: str = "",
+        guardrail_flagged: bool = False,
+    ) -> FaithfulnessResult | None:
+        """Evaluate claim-level groundedness against retrieved chunks & visual evidence."""
+        if guardrail_flagged:
+            return FaithfulnessResult(
+                score=1.0,
+                reason="Prompt blocked by Llama Prompt Guard 2 before LLM generation.",
+                supported_claims=1,
+                total_claims=1,
+            )
+
+        context_blocks: list[str] = []
+        if visual_context.strip():
+            context_blocks.append(f"[Visual Observation]\n{visual_context.strip()}")
+        for chunk in retrieved_chunks:
+            page_info = f", p.{chunk.page_number}" if chunk.page_number else ""
+            context_blocks.append(
+                f"[{chunk.index}] ({chunk.filename}{page_info})\n{chunk.content.strip()}"
+            )
+
+        if not context_blocks:
+            # Direct conversation without RAG or image evidence has no retrieval ground truth
+            return None
+
+        system_prompt = (
+            "You are a strict RAG Faithfulness Evaluator.\n"
+            "Verify whether every factual claim in the assistant's response is supported by the provided context.\n"
+            "Respond in STRICT JSON with keys:\n"
+            "- total_claims: integer >= 0\n"
+            "- supported_claims: integer >= 0 (<= total_claims)\n"
+            "- score: float between 0.0 and 1.0 (supported_claims / total_claims; 1.0 if answer appropriately states context lacks info)\n"
+            "- reason: concise 1-sentence justification referencing any unsupported claim if score < 1.0."
+        )
+        user_payload = json.dumps(
+            {
+                "question": user_query,
+                "context": "\n\n".join(context_blocks)[:14000],
+                "assistant_answer": assistant_response[:6000],
+            }
+        )
+
+        try:
+            parsed = await self._groq.complete_json(
+                model=self._settings.groq_router_model,
+                system_prompt=system_prompt,
+                user_prompt=user_payload,
+                max_completion_tokens=1024,
+            )
+            total_claims = max(0, int(parsed.get("total_claims", 1)))
+            supported_claims = max(0, min(total_claims, int(parsed.get("supported_claims", total_claims))))
+            raw_score = parsed.get("score")
+            if raw_score is not None:
+                score = max(0.0, min(1.0, float(raw_score)))
+            elif total_claims > 0:
+                score = supported_claims / total_claims
+            else:
+                score = 1.0
+
+            return FaithfulnessResult(
+                score=round(score, 3),
+                reason=str(parsed.get("reason") or "Faithfulness evaluated against retrieved evidence.").strip(),
+                supported_claims=supported_claims,
+                total_claims=total_claims,
+            )
+        except Exception as exc:
+            logger.warning("Live faithfulness scoring failed: %s", exc)
+            return None

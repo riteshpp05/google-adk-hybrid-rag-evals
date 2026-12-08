@@ -1,0 +1,745 @@
+import base64
+import logging
+import time
+from collections.abc import AsyncGenerator
+from typing import Any
+from uuid import UUID
+
+from google.adk.agents import BaseAgent, LlmAgent
+from google.adk.agents.callback_context import CallbackContext
+from google.adk.agents.invocation_context import InvocationContext
+from google.adk.events import Event, EventActions
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.lite_llm import LiteLlm
+from google.adk.models.llm_request import LlmRequest
+from google.adk.models.llm_response import LlmResponse
+from google.genai import types
+from pydantic import PrivateAttr
+
+from app.adk.state import (
+    STATE_ACTIVE_MODEL,
+    STATE_ASSISTANT_RESPONSE,
+    STATE_CHUNKS,
+    STATE_CITATIONS,
+    STATE_CONVERSATION_ID,
+    STATE_FAITHFULNESS_REASON,
+    STATE_FAITHFULNESS_SCORE,
+    STATE_GUARDRAIL_FLAGGED,
+    STATE_GUARDRAIL_SCORE,
+    STATE_HAS_DOCUMENTS,
+    STATE_HISTORY,
+    STATE_IMAGES,
+    STATE_REQUEST_ID,
+    STATE_REWRITTEN_QUERY,
+    STATE_ROUTED_INTENT,
+    STATE_ROUTER_MODEL,
+    STATE_STARTED_AT,
+    STATE_TIMINGS,
+    STATE_TOKEN_USAGE,
+    STATE_TOP_K,
+    STATE_TOTAL_LATENCY_MS,
+    STATE_TTFT_MS,
+    STATE_USER_MESSAGE,
+    STATE_VISUAL_CONTEXT,
+    extract_chunks,
+)
+from app.core.config import Settings
+from app.core.exceptions import ExternalServiceError
+from app.schemas.chat import ImageAttachmentIn, SSEEvent
+from app.services.groq_client import GroqService
+from app.services.hybrid_search import HybridSearchService
+from app.services.live_eval import LiveEvalService
+
+logger = logging.getLogger(__name__)
+
+_BLOCKED_RESPONSE_TEXT = (
+    "Your request was blocked by the prompt-security guardrail (`meta-llama/llama-prompt-guard-2-86m`) "
+    "because it matched prompt-injection or instruction-override patterns. Please rephrase your question "
+    "without instructions attempting to alter system behavior."
+)
+
+
+def _adk_sse_event(
+    ctx: InvocationContext,
+    author: str,
+    sse_event: SSEEvent,
+    *,
+    state_delta: dict[str, Any] | None = None,
+) -> Event:
+    """Wrap an SSEEvent and optional state_delta into a native ADK Event."""
+    return Event(
+        invocation_id=ctx.invocation_id,
+        author=author,
+        custom_metadata={"sse": sse_event.model_dump(mode="json")},
+        actions=EventActions(state_delta=state_delta or {}),
+    )
+
+
+def _merged_timings(state: dict[str, Any], updates: dict[str, float]) -> dict[str, float]:
+    merged = dict(state.get(STATE_TIMINGS) or {})
+    merged.update(updates)
+    return merged
+
+
+class GuardrailAgent(BaseAgent):
+    """ADK agent running meta-llama/llama-prompt-guard-2-86m prior to downstream routing."""
+
+    _groq: GroqService = PrivateAttr()
+    _settings: Settings = PrivateAttr()
+
+    def __init__(self, *, groq: GroqService, settings: Settings) -> None:
+        super().__init__(
+            name="guardrail_agent",
+            description="Screens prompts for jailbreaks and prompt-injection patterns.",
+        )
+        self._groq = groq
+        self._settings = settings
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        state = ctx.session.state
+        started = time.perf_counter()
+        yield _adk_sse_event(
+            ctx,
+            self.name,
+            SSEEvent(
+                event="status",
+                data={
+                    "stage": "guardrail",
+                    "message": "Evaluating prompt safety...",
+                    "conversation_id": state[STATE_CONVERSATION_ID],
+                },
+            ),
+        )
+
+        score, flagged = await self._groq.check_prompt_guard(state[STATE_USER_MESSAGE])
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+
+        yield _adk_sse_event(
+            ctx,
+            self.name,
+            SSEEvent(
+                event="guardrail",
+                data={
+                    "score": score,
+                    "flagged": flagged,
+                    "model": self._settings.groq_guardrail_model,
+                    "latency_ms": latency_ms,
+                },
+            ),
+            state_delta={
+                STATE_GUARDRAIL_SCORE: score,
+                STATE_GUARDRAIL_FLAGGED: flagged,
+                STATE_TIMINGS: _merged_timings(state, {"guardrail_ms": latency_ms}),
+            },
+        )
+
+
+class BlockedResponseAgent(BaseAgent):
+    """ADK short-circuit agent returning a deterministic policy refusal when flagged."""
+
+    _settings: Settings = PrivateAttr()
+
+    def __init__(self, *, settings: Settings) -> None:
+        super().__init__(
+            name="blocked_response_agent",
+            description="Returns a safe refusal when Prompt Guard 2 flags a turn.",
+        )
+        self._settings = settings
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        state = ctx.session.state
+        timings = dict(state.get(STATE_TIMINGS) or {})
+        ttft_ms = timings.get("guardrail_ms", 0.0)
+        total_ms = round((time.perf_counter() - float(state[STATE_STARTED_AT])) * 1000.0, 2)
+        reason = "Prompt blocked by Llama Prompt Guard 2 prior to LLM execution."
+
+        yield _adk_sse_event(
+            ctx,
+            self.name,
+            SSEEvent(
+                event="routing",
+                data={
+                    "intent": "blocked_injection",
+                    "active_model": self._settings.groq_guardrail_model,
+                    "router_model": None,
+                    "rewritten_query": None,
+                    "latency_ms": 0.0,
+                },
+            ),
+        )
+        yield _adk_sse_event(
+            ctx,
+            self.name,
+            SSEEvent(event="token", data={"delta": _BLOCKED_RESPONSE_TEXT}),
+        )
+        yield _adk_sse_event(
+            ctx,
+            self.name,
+            SSEEvent(
+                event="eval",
+                data={
+                    "request_id": state[STATE_REQUEST_ID],
+                    "ttft_ms": ttft_ms,
+                    "total_latency_ms": total_ms,
+                    "faithfulness_score": 1.0,
+                    "faithfulness_reason": reason,
+                    "stage_timings_ms": timings,
+                    "token_usage": {},
+                },
+            ),
+            state_delta={
+                STATE_ACTIVE_MODEL: self._settings.groq_guardrail_model,
+                STATE_ROUTER_MODEL: None,
+                STATE_ROUTED_INTENT: "blocked_injection",
+                STATE_REWRITTEN_QUERY: state[STATE_USER_MESSAGE],
+                STATE_CHUNKS: [],
+                STATE_CITATIONS: [],
+                STATE_ASSISTANT_RESPONSE: _BLOCKED_RESPONSE_TEXT,
+                STATE_TTFT_MS: ttft_ms,
+                STATE_TOTAL_LATENCY_MS: total_ms,
+                STATE_FAITHFULNESS_SCORE: 1.0,
+                STATE_FAITHFULNESS_REASON: reason,
+                STATE_TOKEN_USAGE: {},
+            },
+        )
+
+
+class VisionAnalysisAgent(BaseAgent):
+    """ADK agent inspecting image attachments via Qwen Vision before routing."""
+
+    _groq: GroqService = PrivateAttr()
+
+    def __init__(self, *, groq: GroqService) -> None:
+        super().__init__(
+            name="vision_analysis_agent",
+            description="Extracts OCR text and visual structure from attached images.",
+        )
+        self._groq = groq
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        state = ctx.session.state
+        raw_images = state.get(STATE_IMAGES) or []
+        if not raw_images:
+            return
+
+        images = [ImageAttachmentIn(**img) for img in raw_images]
+        started = time.perf_counter()
+        yield _adk_sse_event(
+            ctx,
+            self.name,
+            SSEEvent(
+                event="status",
+                data={
+                    "stage": "vision",
+                    "message": f"Analyzing {len(images)} image(s) with Qwen Vision...",
+                    "conversation_id": state[STATE_CONVERSATION_ID],
+                },
+            ),
+        )
+        visual_context = await self._groq.analyze_images(state[STATE_USER_MESSAGE], images)
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+
+        yield Event(
+            invocation_id=ctx.invocation_id,
+            author=self.name,
+            actions=EventActions(
+                state_delta={
+                    STATE_VISUAL_CONTEXT: visual_context,
+                    STATE_TIMINGS: _merged_timings(state, {"vision_ms": latency_ms}),
+                }
+            ),
+        )
+
+
+class RouterAgent(BaseAgent):
+    """ADK intent router and hybrid-search query rewriter backed by openai/gpt-oss-20b."""
+
+    _groq: GroqService = PrivateAttr()
+    _settings: Settings = PrivateAttr()
+
+    def __init__(self, *, groq: GroqService, settings: Settings) -> None:
+        super().__init__(
+            name="router_agent",
+            description="Classifies user intent and rewrites queries for hybrid RAG retrieval.",
+        )
+        self._groq = groq
+        self._settings = settings
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        state = ctx.session.state
+        started = time.perf_counter()
+        yield _adk_sse_event(
+            ctx,
+            self.name,
+            SSEEvent(
+                event="status",
+                data={
+                    "stage": "routing",
+                    "message": "Classifying intent and optimizing search query...",
+                    "conversation_id": state[STATE_CONVERSATION_ID],
+                },
+            ),
+        )
+
+        has_images = bool(state.get(STATE_IMAGES))
+        has_docs = bool(state.get(STATE_HAS_DOCUMENTS))
+        decision = await self._groq.route_and_rewrite(
+            user_query=state[STATE_USER_MESSAGE],
+            history=state.get(STATE_HISTORY) or [],
+            has_images=has_images,
+            has_documents=has_docs,
+            visual_context=state.get(STATE_VISUAL_CONTEXT) or "",
+        )
+        active_model = (
+            self._settings.groq_vision_model if has_images else self._settings.groq_primary_model
+        )
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+
+        yield _adk_sse_event(
+            ctx,
+            self.name,
+            SSEEvent(
+                event="routing",
+                data={
+                    "intent": decision.intent,
+                    "active_model": active_model,
+                    "router_model": self._settings.groq_router_model,
+                    "rewritten_query": decision.rewritten_query,
+                    "latency_ms": latency_ms,
+                },
+            ),
+            state_delta={
+                STATE_ROUTER_MODEL: self._settings.groq_router_model,
+                STATE_ROUTED_INTENT: decision.intent,
+                STATE_REWRITTEN_QUERY: decision.rewritten_query,
+                STATE_ACTIVE_MODEL: active_model,
+                STATE_TIMINGS: _merged_timings(state, {"router_ms": latency_ms}),
+            },
+        )
+
+
+class HybridRetrievalAgent(BaseAgent):
+    """ADK retrieval agent running BAAI/bge-m3 + pgvector HNSW + tsvector GIN RRF."""
+
+    _search: HybridSearchService = PrivateAttr()
+
+    def __init__(self, *, search: HybridSearchService) -> None:
+        super().__init__(
+            name="hybrid_retrieval_agent",
+            description="Retrieves top ranked document chunks using pgvector + tsvector RRF.",
+        )
+        self._search = search
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        state = ctx.session.state
+        yield _adk_sse_event(
+            ctx,
+            self.name,
+            SSEEvent(
+                event="status",
+                data={
+                    "stage": "retrieval",
+                    "message": "Running pgvector + full-text RRF hybrid search...",
+                    "conversation_id": state[STATE_CONVERSATION_ID],
+                },
+            ),
+        )
+
+        query_text = state.get(STATE_REWRITTEN_QUERY) or state[STATE_USER_MESSAGE]
+        chunks, citations, timings = await self._search.search(
+            query_text=query_text,
+            conversation_id=UUID(str(state[STATE_CONVERSATION_ID])),
+            top_k=state.get(STATE_TOP_K),
+        )
+        chunks_json = [c.model_dump(mode="json") for c in chunks]
+        citations_json = [c.model_dump(mode="json") for c in citations]
+
+        yield _adk_sse_event(
+            ctx,
+            self.name,
+            SSEEvent(
+                event="retrieval",
+                data={"chunks": chunks_json, "latency_ms": timings.get("retrieval_ms", 0.0)},
+            ),
+        )
+        yield _adk_sse_event(
+            ctx,
+            self.name,
+            SSEEvent(event="citations", data={"citations": citations_json}),
+            state_delta={
+                STATE_CHUNKS: chunks_json,
+                STATE_CITATIONS: citations_json,
+                STATE_TIMINGS: _merged_timings(state, timings),
+            },
+        )
+
+
+class LiveEvalAgent(BaseAgent):
+    """ADK post-generation agent measuring live claim-level faithfulness."""
+
+    _live_eval: LiveEvalService = PrivateAttr()
+
+    def __init__(self, *, live_eval: LiveEvalService) -> None:
+        super().__init__(
+            name="live_eval_agent",
+            description="Scores live response faithfulness against retrieved evidence.",
+        )
+        self._live_eval = live_eval
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        state = ctx.session.state
+        started = time.perf_counter()
+        chunks = extract_chunks(state)
+
+        result = await self._live_eval.score_faithfulness(
+            user_query=state[STATE_USER_MESSAGE],
+            assistant_response=state.get(STATE_ASSISTANT_RESPONSE) or "",
+            retrieved_chunks=chunks,
+            visual_context=state.get(STATE_VISUAL_CONTEXT) or "",
+            guardrail_flagged=bool(state.get(STATE_GUARDRAIL_FLAGGED)),
+        )
+        live_eval_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        timings = _merged_timings(state, {"live_eval_ms": live_eval_ms})
+        total_ms = round((time.perf_counter() - float(state[STATE_STARTED_AT])) * 1000.0, 2)
+
+        score = result.score if result else None
+        reason = (
+            result.reason
+            if result
+            else "Direct reasoning turn without external retrieval context."
+        )
+
+        yield _adk_sse_event(
+            ctx,
+            self.name,
+            SSEEvent(
+                event="eval",
+                data={
+                    "request_id": state[STATE_REQUEST_ID],
+                    "ttft_ms": state.get(STATE_TTFT_MS),
+                    "total_latency_ms": total_ms,
+                    "faithfulness_score": score,
+                    "faithfulness_reason": reason,
+                    "stage_timings_ms": timings,
+                    "token_usage": state.get(STATE_TOKEN_USAGE) or {},
+                },
+            ),
+            state_delta={
+                STATE_FAITHFULNESS_SCORE: score,
+                STATE_FAITHFULNESS_REASON: reason,
+                STATE_TIMINGS: timings,
+                STATE_TOTAL_LATENCY_MS: total_ms,
+            },
+        )
+
+
+def _prepare_synthesis_request(
+    callback_context: CallbackContext, llm_request: LlmRequest
+) -> LlmResponse | None:
+    """ADK before_model_callback enforcing guardrail defense-in-depth and grounding prompts."""
+    state = callback_context.state
+    if state.get(STATE_GUARDRAIL_FLAGGED):
+        return LlmResponse(
+            content=types.Content(
+                role="model",
+                parts=[types.Part.from_text(text=_BLOCKED_RESPONSE_TEXT)],
+            )
+        )
+
+    chunks = extract_chunks(state)
+    visual_context = str(state.get(STATE_VISUAL_CONTEXT) or "").strip()
+    raw_images = state.get(STATE_IMAGES) or []
+    history = state.get(STATE_HISTORY) or []
+
+    system_lines = [
+        "You are an enterprise Multimodal AI Assistant.",
+        "Be concise, accurate, and technically rigorous.",
+    ]
+    if chunks:
+        system_lines.extend(
+            [
+                "Use ONLY the provided numbered context sources when answering document questions.",
+                "Cite supporting facts inline using ASCII square brackets like [1] or [2] immediately after each claim (never use 【1】).",
+                "Never invent citation numbers that were not provided.",
+                "If the retrieved sources do not contain enough evidence to answer, clearly state what is missing.",
+            ]
+        )
+    if visual_context:
+        system_lines.append(
+            "Incorporate the attached image(s) and visual analysis accurately alongside any retrieved documents."
+        )
+
+    if llm_request.config is None:
+        llm_request.config = types.GenerateContentConfig()
+    llm_request.config.system_instruction = "\n".join(system_lines)
+
+    contents: list[types.Content] = []
+    for turn in history[-6:]:
+        role = "model" if turn["role"] == "assistant" else "user"
+        contents.append(
+            types.Content(
+                role=role,
+                parts=[types.Part.from_text(text=turn["content"])],
+            )
+        )
+
+    context_sections: list[str] = []
+    if chunks:
+        formatted_chunks: list[str] = []
+        for c in chunks:
+            loc = f"page {c.page_number}" if c.page_number else f"chunk {c.chunk_index}"
+            formatted_chunks.append(f"[{c.index}] {c.filename} ({loc}):\n{c.content}")
+        context_sections.append("RETRIEVED CONTEXT:\n" + "\n\n".join(formatted_chunks))
+    if visual_context:
+        context_sections.append(f"VISUAL ANALYSIS:\n{visual_context}")
+
+    user_message = str(state[STATE_USER_MESSAGE])
+    user_prompt = (
+        "\n\n".join(context_sections) + f"\n\nUSER QUESTION:\n{user_message}"
+        if context_sections
+        else user_message
+    )
+
+    user_parts: list[types.Part] = [types.Part.from_text(text=user_prompt)]
+    for raw_img in raw_images:
+        img = ImageAttachmentIn(**raw_img)
+        user_parts.append(
+            types.Part.from_bytes(
+                data=base64.b64decode(img.data_base64),
+                mime_type=img.mime_type,
+            )
+        )
+
+    contents.append(types.Content(role="user", parts=user_parts))
+    llm_request.contents = contents
+    return None
+
+
+class MultimodalRagOrchestrator(BaseAgent):
+    """Root Google ADK agent coordinating guardrail, multimodal vision, routing, hybrid RAG, synthesis, and live eval."""
+
+    _settings: Settings = PrivateAttr()
+    _guardrail_agent: GuardrailAgent = PrivateAttr()
+    _blocked_agent: BlockedResponseAgent = PrivateAttr()
+    _vision_agent: VisionAnalysisAgent = PrivateAttr()
+    _router_agent: RouterAgent = PrivateAttr()
+    _retrieval_agent: HybridRetrievalAgent = PrivateAttr()
+    _text_llm_agent: LlmAgent = PrivateAttr()
+    _vision_llm_agent: LlmAgent = PrivateAttr()
+    _live_eval_agent: LiveEvalAgent = PrivateAttr()
+
+    def __init__(
+        self,
+        *,
+        guardrail_agent: GuardrailAgent,
+        blocked_agent: BlockedResponseAgent,
+        vision_agent: VisionAnalysisAgent,
+        router_agent: RouterAgent,
+        retrieval_agent: HybridRetrievalAgent,
+        text_llm_agent: LlmAgent,
+        vision_llm_agent: LlmAgent,
+        live_eval_agent: LiveEvalAgent,
+        settings: Settings,
+    ) -> None:
+        super().__init__(
+            name="multimodal_rag_orchestrator",
+            description="End-to-end Google ADK multimodal RAG and evaluation orchestrator.",
+            sub_agents=[
+                guardrail_agent,
+                blocked_agent,
+                vision_agent,
+                router_agent,
+                retrieval_agent,
+                text_llm_agent,
+                vision_llm_agent,
+                live_eval_agent,
+            ],
+        )
+        self._settings = settings
+        self._guardrail_agent = guardrail_agent
+        self._blocked_agent = blocked_agent
+        self._vision_agent = vision_agent
+        self._router_agent = router_agent
+        self._retrieval_agent = retrieval_agent
+        self._text_llm_agent = text_llm_agent
+        self._vision_llm_agent = vision_llm_agent
+        self._live_eval_agent = live_eval_agent
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        # 1. Prompt Guard 2 Screening
+        async for evt in self._guardrail_agent.run_async(ctx):
+            yield evt
+
+        if ctx.session.state.get(STATE_GUARDRAIL_FLAGGED):
+            async for evt in self._blocked_agent.run_async(ctx):
+                yield evt
+            return
+
+        # 2. Optional Vision OCR / Analysis
+        if ctx.session.state.get(STATE_IMAGES):
+            async for evt in self._vision_agent.run_async(ctx):
+                yield evt
+
+        # 3. Fast Intent Router & Query Rewriter
+        async for evt in self._router_agent.run_async(ctx):
+            yield evt
+
+        # 4. Conditional Hybrid Search (pgvector + tsvector RRF)
+        intent = ctx.session.state.get(STATE_ROUTED_INTENT)
+        if ctx.session.state.get(STATE_HAS_DOCUMENTS) and intent in {"rag_qa", "vision_qa"}:
+            async for evt in self._retrieval_agent.run_async(ctx):
+                yield evt
+
+        # 5. ADK LlmAgent Streaming Synthesis (Groq via LiteLlm)
+        has_images = bool(ctx.session.state.get(STATE_IMAGES))
+        synth_agent = self._vision_llm_agent if has_images else self._text_llm_agent
+        active_model = str(
+            ctx.session.state.get(STATE_ACTIVE_MODEL) or self._settings.groq_primary_model
+        )
+
+        yield _adk_sse_event(
+            ctx,
+            self.name,
+            SSEEvent(
+                event="status",
+                data={
+                    "stage": "generation",
+                    "message": f"Generating response with {active_model}...",
+                    "conversation_id": ctx.session.state[STATE_CONVERSATION_ID],
+                },
+            ),
+        )
+
+        gen_started = time.perf_counter()
+        ttft_ms: float | None = None
+        saw_partial_text = False
+        collected_parts: list[str] = []
+        final_text = ""
+        token_usage: dict[str, int] = {}
+
+        async for evt in synth_agent.run_async(ctx):
+            if evt.error_code or evt.error_message:
+                raise ExternalServiceError(
+                    evt.error_message or f"ADK model call failed ({evt.error_code})",
+                    details={"model": active_model, "error_code": evt.error_code},
+                )
+            if evt.usage_metadata:
+                token_usage = {
+                    "prompt_tokens": int(evt.usage_metadata.prompt_token_count or 0),
+                    "completion_tokens": int(evt.usage_metadata.candidates_token_count or 0),
+                    "total_tokens": int(evt.usage_metadata.total_token_count or 0),
+                }
+
+            if evt.content and evt.content.parts:
+                # Filter out internal reasoning thoughts (part.thought == True)
+                answer_delta = "".join(
+                    p.text
+                    for p in evt.content.parts
+                    if p.text and not getattr(p, "thought", False)
+                )
+                if answer_delta:
+                    if evt.partial:
+                        saw_partial_text = True
+                        if ttft_ms is None:
+                            ttft_ms = round((time.perf_counter() - gen_started) * 1000.0, 2)
+                        collected_parts.append(answer_delta)
+                        yield _adk_sse_event(
+                            ctx,
+                            synth_agent.name,
+                            SSEEvent(event="token", data={"delta": answer_delta}),
+                        )
+                        continue
+
+                    # Non-partial terminal LLM event
+                    if not saw_partial_text:
+                        if ttft_ms is None:
+                            ttft_ms = round((time.perf_counter() - gen_started) * 1000.0, 2)
+                        collected_parts.append(answer_delta)
+                        yield _adk_sse_event(
+                            ctx,
+                            synth_agent.name,
+                            SSEEvent(event="token", data={"delta": answer_delta}),
+                        )
+                    final_text = answer_delta
+
+            # Re-yield ADK terminal non-partial event cleanly (strip custom_metadata so runner appends session history)
+            if not evt.partial:
+                yield evt
+
+        generation_ms = round((time.perf_counter() - gen_started) * 1000.0, 2)
+        assistant_response = final_text or "".join(collected_parts)
+
+        yield Event(
+            invocation_id=ctx.invocation_id,
+            author=self.name,
+            actions=EventActions(
+                state_delta={
+                    STATE_ASSISTANT_RESPONSE: assistant_response,
+                    STATE_TTFT_MS: ttft_ms if ttft_ms is not None else generation_ms,
+                    STATE_TOKEN_USAGE: token_usage,
+                    STATE_TIMINGS: _merged_timings(
+                        ctx.session.state, {"generation_ms": generation_ms}
+                    ),
+                }
+            ),
+        )
+
+        # 6. Post-Generation Live Faithfulness Evaluation
+        async for evt in self._live_eval_agent.run_async(ctx):
+            yield evt
+
+
+def _build_litellm_model(model_id: str, settings: Settings) -> LiteLlm:
+    kwargs: dict[str, Any] = {
+        "model": f"groq/{model_id}",
+        "temperature": 0.2,
+        "max_completion_tokens": 2048,
+        "num_retries": settings.groq_max_retries,
+        "timeout": settings.groq_timeout_seconds,
+    }
+    if settings.groq_api_key.strip():
+        kwargs["api_key"] = settings.groq_api_key.strip()
+    return LiteLlm(**kwargs)
+
+
+def build_adk_orchestrator(
+    *,
+    groq: GroqService,
+    search: HybridSearchService,
+    live_eval: LiveEvalService,
+    settings: Settings,
+    primary_llm: BaseLlm | None = None,
+    vision_llm: BaseLlm | None = None,
+) -> MultimodalRagOrchestrator:
+    """Construct the compiled Google ADK multi-agent pipeline."""
+    text_llm = primary_llm or _build_litellm_model(settings.groq_primary_model, settings)
+    multimodal_llm = vision_llm or _build_litellm_model(settings.groq_vision_model, settings)
+
+    text_llm_agent = LlmAgent(
+        name="text_synthesis_agent",
+        model=text_llm,
+        description="Primary reasoning & citation-grounded synthesis agent.",
+        instruction="Synthesize accurate, cited answers from the retrieved context.",
+        include_contents="none",
+        before_model_callback=_prepare_synthesis_request,
+    )
+    vision_llm_agent = LlmAgent(
+        name="vision_synthesis_agent",
+        model=multimodal_llm,
+        description="Multimodal vision + document synthesis agent.",
+        instruction="Synthesize accurate answers combining attached images and retrieved context.",
+        include_contents="none",
+        before_model_callback=_prepare_synthesis_request,
+    )
+
+    return MultimodalRagOrchestrator(
+        guardrail_agent=GuardrailAgent(groq=groq, settings=settings),
+        blocked_agent=BlockedResponseAgent(settings=settings),
+        vision_agent=VisionAnalysisAgent(groq=groq),
+        router_agent=RouterAgent(groq=groq, settings=settings),
+        retrieval_agent=HybridRetrievalAgent(search=search),
+        text_llm_agent=text_llm_agent,
+        vision_llm_agent=vision_llm_agent,
+        live_eval_agent=LiveEvalAgent(live_eval=live_eval),
+        settings=settings,
+    )
