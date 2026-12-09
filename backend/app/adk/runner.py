@@ -21,7 +21,7 @@ from app.schemas.chat import (
     SSEEvent,
 )
 
-_APP_NAME = "multimodal_rag"
+_APP_NAME = "cairn"
 
 
 class AdkChatRuntime:

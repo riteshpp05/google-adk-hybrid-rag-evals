@@ -5,17 +5,17 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SAMPLE_DOC_PATH = path.resolve(
   __dirname,
-  "../../evals/corpus/nexus_rag_architecture.md"
+  "../../evals/corpus/cairn_architecture.md"
 );
 
-test.describe("Multimodal RAG Chat & Eval Inspector E2E", () => {
+test.describe("Cairn Chat & Eval Inspector E2E", () => {
   test("toggles Eval Inspector drawer, uploads document, streams SSE citations, and inspects trace", async ({
     page,
   }) => {
     await page.goto("/");
 
     // 1. Verify minimal empty state and toggleable Eval Inspector drawer (collapsed by default)
-    await expect(page.getByText("What would you like to explore?")).toBeVisible();
+    await expect(page.getByText("Cairn Workspace")).toBeVisible();
     const drawer = page.getByTestId("eval-inspector-drawer");
     await expect(drawer).toBeHidden();
 
@@ -31,7 +31,7 @@ test.describe("Multimodal RAG Chat & Eval Inspector E2E", () => {
 
     const attachedChip = page.getByTestId("attached-doc-chip");
     await expect(attachedChip).toBeVisible({ timeout: 30_000 });
-    await expect(attachedChip).toContainText("nexus_rag_architecture.md");
+    await expect(attachedChip).toContainText("cairn_architecture.md");
 
     // 3. Submit a RAG query and verify real-time SSE token streaming + citations
     const chatInput = page.getByTestId("chat-input");
@@ -54,7 +54,7 @@ test.describe("Multimodal RAG Chat & Eval Inspector E2E", () => {
 
     const citationModal = page.getByTestId("citation-modal");
     await expect(citationModal).toBeVisible();
-    await expect(citationModal).toContainText("nexus_rag_architecture.md");
+    await expect(citationModal).toContainText("cairn_architecture.md");
     await page.keyboard.press("Escape");
     await expect(citationModal).toBeHidden();
 

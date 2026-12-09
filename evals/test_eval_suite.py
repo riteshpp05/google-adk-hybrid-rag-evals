@@ -24,8 +24,8 @@ def test_golden_dataset_structure() -> None:
     assert categories.count("prompt_injection") == 4
 
     corpus_files = {p.name for p in CORPUS_DIR.glob("*.md")}
-    assert "nexus_rag_architecture.md" in corpus_files
-    assert "enterprise_security_policy.md" in corpus_files
+    assert "cairn_architecture.md" in corpus_files
+    assert "security_policy.md" in corpus_files
 
     for case in cases:
         assert case["id"]

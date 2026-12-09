@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "multimodal-rag-backend"
-version = "0.1.0"
-description = "Production FastAPI + Google ADK backend for Multimodal RAG Chatbot with Groq inference and pgvector hybrid search"
+name = "cairn-backend"
+version = "0.3.0"
+description = "FastAPI and Google ADK backend for Cairn with Groq/Gemini inference and pgvector RRF hybrid search"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",

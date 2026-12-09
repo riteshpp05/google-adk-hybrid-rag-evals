@@ -256,7 +256,7 @@ async def run_evaluation_suite(
 
 def _print_console_summary(report: EvalReport, json_path: Path, md_path: Path) -> None:
     s = report.summary
-    table = Table(title="Multimodal RAG CI/CD Evaluation Summary")
+    table = Table(title="Cairn Evaluation Gate Summary")
     table.add_column("Metric", style="cyan")
     table.add_column("Value", justify="right")
     table.add_row("Mean Faithfulness", str(s.mean_faithfulness))

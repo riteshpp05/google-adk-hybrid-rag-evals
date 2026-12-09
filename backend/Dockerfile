@@ -15,8 +15,9 @@ RUN apt-get update \
 COPY pyproject.toml ./
 COPY app ./app
 
-RUN pip install --upgrade pip \
-    && pip install . \
+ENV PIP_DEFAULT_TIMEOUT=180 \
+    PIP_RETRIES=15
+RUN pip install . \
     && mkdir -p /app/.cache/fastembed
 
 EXPOSE 8000

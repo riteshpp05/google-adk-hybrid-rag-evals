@@ -31,7 +31,9 @@ export function useChatStream(
     abortRef.current = null;
     setIsStreaming(false);
     setMessages((prev) =>
-      prev.map((m) => (m.isStreaming ? { ...m, isStreaming: false, statusText: null } : m))
+      prev.map((m) =>
+        m.isStreaming ? { ...m, isStreaming: false, statusText: null, activeStage: null } : m
+      )
     );
   }, [setMessages]);
 
@@ -96,6 +98,7 @@ export function useChatStream(
         created_at: nowIso,
         isStreaming: true,
         statusText: "Initializing pipeline...",
+        activeStage: "guardrail",
       };
 
       setMessages((prev) => [...prev, userMsg, assistantMsg]);
@@ -132,6 +135,7 @@ export function useChatStream(
                 ...m,
                 conversation_id: data.conversation_id || m.conversation_id,
                 statusText: data.message,
+                activeStage: data.stage,
               }));
             },
             onGuardrail: (data) => {
@@ -227,6 +231,7 @@ export function useChatStream(
                       eval_trace: data.eval_trace,
                       isStreaming: false,
                       statusText: null,
+                      activeStage: null,
                     };
                   }
                   return m;
@@ -241,6 +246,7 @@ export function useChatStream(
                 ...m,
                 isStreaming: false,
                 statusText: null,
+                activeStage: null,
                 content: m.content || `Error (${data.code}): ${data.message}`,
               }));
             },
@@ -255,6 +261,7 @@ export function useChatStream(
             ...m,
             isStreaming: false,
             statusText: null,
+            activeStage: null,
             content: m.content || `Error: ${msg}`,
           }));
         }

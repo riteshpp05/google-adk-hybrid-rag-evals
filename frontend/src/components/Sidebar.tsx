@@ -1,5 +1,6 @@
 import { FileText, Plus, Trash2 } from "lucide-react";
 import type { ConversationSummary, DocumentOut } from "../types/api";
+import { CairnMark } from "./CairnMark";
 
 interface SidebarProps {
   isOpen: boolean;
@@ -28,7 +29,10 @@ export function Sidebar({
     <aside className="flex h-full w-60 shrink-0 flex-col border-r border-zinc-200/80 bg-[#F9F9FB]">
       {/* Header */}
       <div className="flex h-12 items-center justify-between px-3.5">
-        <span className="text-[13px] font-semibold tracking-tight text-zinc-900">Nexus</span>
+        <div className="flex items-center gap-2">
+          <CairnMark className="h-4 w-4 text-zinc-900" />
+          <span className="text-[13px] font-semibold tracking-tight text-zinc-900">Cairn</span>
+        </div>
         <button
           type="button"
           data-testid="new-chat-btn"
@@ -98,8 +102,13 @@ export function Sidebar({
                       <div className="truncate text-xs font-medium text-zinc-700">
                         {doc.filename}
                       </div>
-                      <div className="font-mono text-[10px] text-zinc-400">
-                        {doc.chunk_count} chunks{doc.page_count ? ` · ${doc.page_count}p` : ""}
+                      <div className="flex items-center gap-1.5 font-mono text-[10px] text-zinc-400">
+                        <span>
+                          {doc.chunk_count} chunks{doc.page_count ? ` · ${doc.page_count}p` : ""}
+                        </span>
+                        <span className="rounded border border-zinc-200 bg-white px-1 py-px text-[9px] text-zinc-500">
+                          {doc.conversation_id === null ? "shared" : "thread"}
+                        </span>
                       </div>
                     </div>
                   </div>

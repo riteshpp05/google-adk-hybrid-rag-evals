@@ -508,8 +508,8 @@ def _prepare_synthesis_request(
     history = state.get(STATE_HISTORY) or []
 
     system_lines = [
-        "You are an enterprise Multimodal AI Assistant.",
-        "Be concise, accurate, and technically rigorous.",
+        "You are Cairn, a research and document-analysis assistant.",
+        "Keep answers direct, concise, and technically precise.",
     ]
     if chunks:
         system_lines.extend(
@@ -618,7 +618,7 @@ class MultimodalRagOrchestrator(BaseAgent):
         ]
         super().__init__(
             name="multimodal_rag_orchestrator",
-            description="End-to-end Google ADK multimodal RAG and evaluation orchestrator.",
+            description="Google ADK orchestration pipeline for Cairn.",
             sub_agents=sub_agents,
         )
         self._settings = settings

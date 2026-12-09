@@ -1,1 +1,1 @@
-"""Multimodal RAG Backend Application Package."""
+"""Cairn backend application package."""

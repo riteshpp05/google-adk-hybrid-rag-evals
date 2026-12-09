@@ -12,6 +12,7 @@ interface PendingImage extends ImageAttachmentIn {
 interface MultimodalComposerProps {
   isStreaming: boolean;
   provider: LlmProvider;
+  availableProviders?: Record<string, boolean>;
   onProviderChange: (provider: LlmProvider) => void;
   ensureConversationId: () => Promise<string>;
   onDocumentIndexed: () => void;
@@ -39,6 +40,7 @@ async function fileToBase64(file: File): Promise<{ base64: string; dataUrl: stri
 export function MultimodalComposer({
   isStreaming,
   provider,
+  availableProviders,
   onProviderChange,
   ensureConversationId,
   onDocumentIndexed,
@@ -248,7 +250,7 @@ export function MultimodalComposer({
               handleSubmit();
             }
           }}
-          placeholder="Message Nexus, drop files, or record voice..."
+          placeholder="Ask a question, drop files, or record voice..."
           className="w-full resize-none bg-transparent px-1 text-[14px] leading-relaxed text-zinc-900 placeholder:text-zinc-400 focus:outline-none"
         />
 
@@ -305,6 +307,7 @@ export function MultimodalComposer({
             >
               {(["groq", "gemini"] as const).map((option) => {
                 const active = provider === option;
+                const online = availableProviders?.[option];
                 return (
                   <button
                     key={option}
@@ -312,12 +315,19 @@ export function MultimodalComposer({
                     data-testid={`provider-${option}-btn`}
                     aria-pressed={active}
                     onClick={() => onProviderChange(option)}
-                    className={`rounded-md px-2 py-1 transition ${
+                    className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 transition ${
                       active
                         ? "bg-white text-zinc-900 shadow-xs"
                         : "text-zinc-500 hover:text-zinc-900"
                     }`}
                   >
+                    {online !== undefined && (
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          online ? "bg-emerald-500" : "bg-zinc-300"
+                        }`}
+                      />
+                    )}
                     {option === "groq" ? "Groq" : "Gemini"}
                   </button>
                 );

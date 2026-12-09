@@ -1,6 +1,5 @@
 -- =============================================================================
--- Multimodal AI Chatbot + Hybrid RAG + Automated Evals Schema
--- PostgreSQL 16+ with pgvector (HNSW cosine similarity) & tsvector (GIN FTS)
+-- Cairn — PostgreSQL 16 + pgvector (HNSW cosine) & tsvector (GIN FTS) Schema
 -- =============================================================================
 
 -- Enable required extensions

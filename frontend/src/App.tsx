@@ -1,5 +1,6 @@
 import { Activity, PanelLeft } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { getHealth } from "./api/client";
 import { ChatArea } from "./components/ChatArea";
 import { CitationModal } from "./components/CitationModal";
 import { EvalInspectorDrawer } from "./components/EvalInspectorDrawer";
@@ -7,7 +8,7 @@ import { MultimodalComposer } from "./components/MultimodalComposer";
 import { Sidebar } from "./components/Sidebar";
 import { useChatStream } from "./hooks/useChatStream";
 import { useConversations } from "./hooks/useConversations";
-import type { CitationItem, LlmProvider } from "./types/api";
+import type { CitationItem, HealthStatusResponse, LlmProvider } from "./types/api";
 
 export function App() {
   const {
@@ -32,6 +33,32 @@ export function App() {
   const [activeCitation, setActiveCitation] = useState<CitationItem | null>(null);
   const [highlightedChunkId, setHighlightedChunkId] = useState<string | null>(null);
   const [provider, setProvider] = useState<LlmProvider>("groq");
+  const [health, setHealth] = useState<HealthStatusResponse | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    getHealth()
+      .then((res) => {
+        if (active) setHealth(res);
+      })
+      .catch(() => {
+        // Keep UI usable when health endpoint is unreachable during startup
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === ".") {
+        e.preventDefault();
+        setIsInspectorOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const { isStreaming, sendMessage, stopStream } = useChatStream(
     setMessages,
@@ -97,19 +124,35 @@ export function App() {
             </span>
           </div>
 
-          <button
-            type="button"
-            data-testid="inspector-toggle-btn"
-            onClick={() => setIsInspectorOpen((prev) => !prev)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
-              isInspectorOpen
-                ? "border-zinc-900 bg-zinc-900 text-white"
-                : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900"
-            }`}
-          >
-            <Activity className="h-3.5 w-3.5" strokeWidth={1.6} />
-            <span>Inspector</span>
-          </button>
+          <div className="flex items-center gap-2">
+            {health && (
+              <span
+                className="hidden items-center gap-1.5 rounded-md border border-zinc-200/80 bg-zinc-50 px-2 py-1 font-mono text-[10px] text-zinc-500 sm:inline-flex"
+                title={`Vector DB: ${health.pgvector_enabled ? "pgvector ready" : "degraded"}`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    health.status === "ok" ? "bg-emerald-500" : "bg-amber-500"
+                  }`}
+                />
+                pgvector · {health.embedding_model.split("/").pop()}
+              </span>
+            )}
+            <button
+              type="button"
+              data-testid="inspector-toggle-btn"
+              onClick={() => setIsInspectorOpen((prev) => !prev)}
+              title="Toggle Eval Inspector (Ctrl/Cmd + .)"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                isInspectorOpen
+                  ? "border-zinc-900 bg-zinc-900 text-white"
+                  : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900"
+              }`}
+            >
+              <Activity className="h-3.5 w-3.5" strokeWidth={1.6} />
+              <span>Inspector</span>
+            </button>
+          </div>
         </header>
 
         <ChatArea
@@ -138,6 +181,7 @@ export function App() {
         <MultimodalComposer
           isStreaming={isStreaming}
           provider={provider}
+          availableProviders={health?.providers}
           onProviderChange={setProvider}
           ensureConversationId={() => ensureActiveConversationId("Document Session")}
           onDocumentIndexed={() => refreshSidebar(activeConversationId)}

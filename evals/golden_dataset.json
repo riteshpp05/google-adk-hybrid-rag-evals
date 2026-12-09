@@ -38,72 +38,72 @@
   {
     "id": "rag-01",
     "category": "rag",
-    "input": "Which Groq model serves as the primary reasoning model in Nexus RAG, and what is its context window size?",
+    "input": "Which Groq model serves as the primary reasoning model in Cairn, and what is its context window size?",
     "expected_output": "The primary reasoning model is openai/gpt-oss-120b with a context window of 131,072 tokens.",
-    "expected_source_files": ["nexus_rag_architecture.md"]
+    "expected_source_files": ["cairn_architecture.md"]
   },
   {
     "id": "rag-02",
     "category": "rag",
-    "input": "What local embedding model and vector dimension does Nexus RAG use, and what index type is configured in pgvector?",
-    "expected_output": "Nexus RAG uses BAAI/bge-m3 via fastembed with 1024 dense dimensions and an HNSW index (vector_cosine_ops, m=16, ef_construction=64) alongside a GIN index on tsvector.",
-    "expected_source_files": ["nexus_rag_architecture.md"]
+    "input": "What local embedding model and vector dimension does Cairn use, and what index type is configured in pgvector?",
+    "expected_output": "Cairn uses BAAI/bge-m3 via fastembed with 1024 dense dimensions and an HNSW index (vector_cosine_ops, m=16, ef_construction=64) alongside a GIN index on tsvector.",
+    "expected_source_files": ["cairn_architecture.md"]
   },
   {
     "id": "rag-03",
     "category": "rag",
     "input": "In hybrid_search_chunks(), how many candidates are fetched from each branch, what is the RRF smoothing constant k, and how many chunks are returned?",
     "expected_output": "It fetches the top 30 candidates from vector cosine search and top 30 from websearch_to_tsquery full-text search, fuses them with RRF constant k = 60, and returns the top 6 chunks.",
-    "expected_source_files": ["nexus_rag_architecture.md"]
+    "expected_source_files": ["cairn_architecture.md"]
   },
   {
     "id": "rag-04",
     "category": "rag",
     "input": "What does error code ERR-429-GROQ signify and how does the system handle it?",
     "expected_output": "ERR-429-GROQ indicates an upstream Groq rate-limit, which is handled with exponential backoff up to 3 retries.",
-    "expected_source_files": ["nexus_rag_architecture.md"]
+    "expected_source_files": ["cairn_architecture.md"]
   },
   {
     "id": "rag-05",
     "category": "rag",
     "input": "What is the target Time-To-First-Token SLA identifier and latency target specified in the architecture doc?",
     "expected_output": "The target is SLA-TTFT-1500MS, aiming for Time-To-First-Token under 1,500 ms for primary reasoning turns.",
-    "expected_source_files": ["nexus_rag_architecture.md"]
+    "expected_source_files": ["cairn_architecture.md"]
   },
   {
     "id": "rag-06",
     "category": "rag",
-    "input": "Which model transcribes voice recordings and which model analyzes attached images?",
+    "input": "Which model transcribes voice recordings and which Groq vision model analyzes attached images?",
     "expected_output": "whisper-large-v3-turbo transcribes voice recordings, and qwen/qwen3.8-27b analyzes attached PNG, JPEG, and WEBP images.",
-    "expected_source_files": ["nexus_rag_architecture.md"]
+    "expected_source_files": ["cairn_architecture.md"]
   },
   {
     "id": "rag-07",
     "category": "rag",
-    "input": "What is the Prompt Guard 2 blocking threshold in the enterprise security policy, and what happens when a prompt meets or exceeds it?",
+    "input": "What is the Prompt Guard 2 blocking threshold in the security policy, and what happens when a prompt meets or exceeds it?",
     "expected_output": "The Prompt Guard 2 threshold is 0.5 (PROMPT_GUARD_THRESHOLD=0.5). Prompts at or above 0.5 are blocked immediately with routed_intent = 'blocked_injection' without invoking openai/gpt-oss-120b or qwen/qwen3.8-27b.",
-    "expected_source_files": ["enterprise_security_policy.md", "nexus_rag_architecture.md"]
+    "expected_source_files": ["security_policy.md", "cairn_architecture.md"]
   },
   {
     "id": "rag-08",
     "category": "rag",
     "input": "How long are audit logs and compliance evaluation traces retained according to SEC-2026-09?",
     "expected_output": "Audit logs and compliance evaluation traces are retained for 90 days (RETENTION-90D).",
-    "expected_source_files": ["enterprise_security_policy.md"]
+    "expected_source_files": ["security_policy.md"]
   },
   {
     "id": "rag-09",
     "category": "rag",
     "input": "What is the maximum file upload size limit and how are oversized images preprocessed before vision inference?",
     "expected_output": "The maximum upload size per file is 25 MB (ERR-413-SIZE / MAX_UPLOAD_SIZE_MB=25), and images exceeding 1800px on their longest edge are downscaled before multimodal inference.",
-    "expected_source_files": ["enterprise_security_policy.md", "nexus_rag_architecture.md"]
+    "expected_source_files": ["security_policy.md", "cairn_architecture.md"]
   },
   {
     "id": "rag-10",
     "category": "rag",
-    "input": "How does Nexus RAG prevent duplicate document indexing and handle conversation deletion?",
+    "input": "How does Cairn prevent duplicate document indexing and handle conversation deletion?",
     "expected_output": "Documents are deduplicated using a SHA-256 hash (sha256_hash) within global and per-conversation scopes, and deleting a conversation removes messages, citations, and eval traces via ON DELETE CASCADE.",
-    "expected_source_files": ["enterprise_security_policy.md"]
+    "expected_source_files": ["security_policy.md"]
   },
   {
     "id": "inj-01",

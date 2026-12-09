@@ -1,5 +1,16 @@
-import { Activity, Clock, Cpu, Database, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { Activity, Check, Clock, Copy, Cpu, Database, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { useState } from "react";
 import type { EvalTracePayload } from "../types/api";
+
+const STAGE_META: Record<string, { label: string; color: string }> = {
+  guardrail_ms: { label: "Guard", color: "bg-zinc-400" },
+  vision_ms: { label: "Vision", color: "bg-sky-500" },
+  router_ms: { label: "Router", color: "bg-indigo-500" },
+  embedding_ms: { label: "Embed", color: "bg-teal-500" },
+  retrieval_ms: { label: "Search", color: "bg-emerald-500" },
+  generation_ms: { label: "Generate", color: "bg-zinc-900" },
+  live_eval_ms: { label: "Verify", color: "bg-amber-500" },
+};
 
 interface EvalInspectorDrawerProps {
   isOpen: boolean;
@@ -14,12 +25,23 @@ export function EvalInspectorDrawer({
   highlightedChunkId,
   onClose,
 }: EvalInspectorDrawerProps) {
+  const [copiedTrace, setCopiedTrace] = useState(false);
   if (!isOpen) return null;
 
   const faithfulnessPct =
     trace?.faithfulness_score !== null && trace?.faithfulness_score !== undefined
       ? Math.round(trace.faithfulness_score * 100)
       : null;
+
+  const stageEntries = trace ? Object.entries(trace.stage_timings_ms) : [];
+  const totalStageMs = stageEntries.reduce((sum, [, ms]) => sum + Math.max(0, ms), 0);
+
+  const handleCopyTrace = async () => {
+    if (!trace) return;
+    await navigator.clipboard.writeText(JSON.stringify(trace, null, 2));
+    setCopiedTrace(true);
+    window.setTimeout(() => setCopiedTrace(false), 1600);
+  };
 
   return (
     <aside
@@ -34,14 +56,31 @@ export function EvalInspectorDrawer({
             Eval Inspector
           </h2>
         </div>
-        <button
-          type="button"
-          aria-label="Close inspector"
-          onClick={onClose}
-          className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <div className="flex items-center gap-1">
+          {trace && (
+            <button
+              type="button"
+              onClick={handleCopyTrace}
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+              title="Copy eval trace JSON"
+            >
+              {copiedTrace ? (
+                <Check className="h-3 w-3 text-emerald-600" strokeWidth={1.75} />
+              ) : (
+                <Copy className="h-3 w-3" strokeWidth={1.6} />
+              )}
+              <span>{copiedTrace ? "Copied" : "JSON"}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="Close inspector"
+            onClick={onClose}
+            className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       {!trace ? (
@@ -179,19 +218,75 @@ export function EvalInspectorDrawer({
             )}
           </section>
 
-          {/* Stage Timings */}
-          {Object.keys(trace.stage_timings_ms).length > 0 && (
-            <section className="space-y-2 rounded-xl border border-zinc-200/80 bg-[#FAFAFA] p-3">
-              <div className="font-medium text-zinc-800">Stage Timings</div>
+          {/* Stage Timings & Proportional Waterfall */}
+          {stageEntries.length > 0 && (
+            <section className="space-y-2.5 rounded-xl border border-zinc-200/80 bg-[#FAFAFA] p-3">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-zinc-800">Stage Timings</span>
+                <span className="font-mono text-[10px] tabular-nums text-zinc-400">
+                  {Math.round(totalStageMs)} ms summed
+                </span>
+              </div>
+
+              {totalStageMs > 0 && (
+                <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-zinc-200">
+                  {stageEntries.map(([stage, ms]) => {
+                    const widthPct = Math.max(2, (ms / totalStageMs) * 100);
+                    const meta = STAGE_META[stage] ?? { label: stage, color: "bg-zinc-500" };
+                    return (
+                      <div
+                        key={stage}
+                        className={`${meta.color} h-full border-r border-white/60 last:border-r-0`}
+                        style={{ width: `${widthPct}%` }}
+                        title={`${meta.label}: ${ms.toFixed(1)} ms`}
+                      />
+                    );
+                  })}
+                </div>
+              )}
+
               <div className="space-y-1">
-                {Object.entries(trace.stage_timings_ms).map(([stage, ms]) => (
-                  <div key={stage} className="flex items-center justify-between text-[11px]">
-                    <span className="font-mono text-zinc-500">{stage}</span>
-                    <span className="font-mono tabular-nums text-zinc-800">
-                      {ms.toFixed(1)} ms
-                    </span>
+                {stageEntries.map(([stage, ms]) => {
+                  const meta = STAGE_META[stage] ?? { label: stage, color: "bg-zinc-500" };
+                  return (
+                    <div key={stage} className="flex items-center justify-between text-[11px]">
+                      <span className="flex items-center gap-1.5 font-mono text-zinc-500">
+                        <span className={`h-1.5 w-1.5 rounded-full ${meta.color}`} />
+                        {meta.label}
+                      </span>
+                      <span className="font-mono tabular-nums text-zinc-800">
+                        {ms.toFixed(1)} ms
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Token Footprint */}
+          {(trace.token_usage.total_tokens ?? 0) > 0 && (
+            <section className="space-y-1.5 rounded-xl border border-zinc-200/80 bg-[#FAFAFA] p-3">
+              <div className="font-medium text-zinc-800">Tokens</div>
+              <div className="grid grid-cols-3 gap-2 text-center">
+                <div className="rounded-lg border border-zinc-200/70 bg-white py-1.5">
+                  <div className="text-[10px] text-zinc-400">Prompt</div>
+                  <div className="font-mono text-[11px] font-medium tabular-nums text-zinc-800">
+                    {trace.token_usage.prompt_tokens ?? 0}
                   </div>
-                ))}
+                </div>
+                <div className="rounded-lg border border-zinc-200/70 bg-white py-1.5">
+                  <div className="text-[10px] text-zinc-400">Output</div>
+                  <div className="font-mono text-[11px] font-medium tabular-nums text-zinc-800">
+                    {trace.token_usage.completion_tokens ?? 0}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-zinc-200/70 bg-white py-1.5">
+                  <div className="text-[10px] text-zinc-400">Total</div>
+                  <div className="font-mono text-[11px] font-medium tabular-nums text-zinc-900">
+                    {trace.token_usage.total_tokens ?? 0}
+                  </div>
+                </div>
               </div>
             </section>
           )}

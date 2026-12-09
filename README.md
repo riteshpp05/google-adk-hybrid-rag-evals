@@ -1,55 +1,72 @@
-# Nexus RAG — Multimodal AI Chatbot & Automated Evals Pipeline
+# Cairn
 
-Production-grade Multimodal AI Chatbot combining a minimal white enterprise React/TypeScript interface, an asynchronous **FastAPI + Google ADK (`google-adk` + `LiteLlm`)** multi-agent orchestration pipeline on **Groq LPU inference**, local **BAAI/bge-m3** embeddings via FastEmbed, **PostgreSQL + pgvector** Hybrid Search (HNSW cosine + `tsvector` GIN merged with Reciprocal Rank Fusion), and an automated **DeepEval** CI/CD evaluation suite.
+**Cairn** is a multi-agent hybrid RAG workbench built on **Google ADK (`google-adk`)**, dual inference routing (**Groq LPU** + **Google Gemini** with automatic failover), local **BAAI/bge-m3** embeddings, **PostgreSQL + pgvector** Reciprocal Rank Fusion retrieval, live per-turn faithfulness scoring, and an automated **DeepEval** CI gate.
 
-## Architecture
+## Problem & Design
 
-- **Frontend (`frontend/`)**: React 18 + Vite + TypeScript + Tailwind CSS v4 (Minimal light aesthetic)
-  - Drag-and-drop multimodal composer (PDF, PNG/JPEG/WEBP, TXT/MD/CSV/JSON) + browser `MediaRecorder` voice capture
-  - Fetch SSE streaming client with `AbortController` and inline clickable `[1]` citation pills
-  - Toggleable **Eval Inspector** drawer showing TTFT latency, stage timings, active routed model, Prompt Guard 2 score, retrieved RRF chunks, and live faithfulness score
-- **Backend (`backend/`)**: FastAPI + Google ADK (`MultimodalRagOrchestrator`, `LlmAgent` + `LiteLlm`, `Runner`, `StreamingMode.SSE`, `before_model_callback`)
-  - **Guardrail**: `meta-llama/llama-prompt-guard-2-86m` (sliding-window prompt-injection classifier)
-  - **Speech-to-Text**: `whisper-large-v3-turbo` (`POST /api/v1/audio/transcribe`)
-  - **Vision / Image Understanding**: `qwen/qwen3.8-27b`
-  - **Intent Router, Query Rewriter & Live Faithfulness Scorer**: `openai/gpt-oss-20b`
-  - **Primary Synthesis**: `openai/gpt-oss-120b`
-  - **Embeddings**: Local `BAAI/bge-m3` (`1024` dims) via `fastembed` (zero API cost)
-- **Database (`db/init.sql`)**: PostgreSQL 16 + `pgvector`
-  - Persistent `conversations`, `messages`, `documents`, `document_chunks`, and `message_eval_traces`
-  - `hybrid_search_chunks()` SQL function executing scoped vector HNSW + GIN `tsvector` Reciprocal Rank Fusion ($k=60$)
-- **Automated Evals (`evals/`)**: DeepEval + Groq judge
-  - 20-case `golden_dataset.json` (6 text, 10 RAG, 4 prompt-injection tests)
-  - Evaluates Faithfulness, Answer Relevancy, Context Precision, Injection Block Rate, and TTFT
-  - Outputs `evals/reports/eval_report.json` + `evals/reports/eval_report.md` and enforces CI/CD thresholds
+Most RAG demos fail in two predictable ways: they blend dense vector similarity and keyword matches poorly (missing exact SKUs, clause numbers, or financial tickers), and they leave the user guessing which model ran, which chunks supported the answer, and how long each stage took.
+
+Cairn separates retrieval, safety, routing, synthesis, and evaluation into explicit Google ADK agents backed by structured SSE telemetry:
+
+```mermaid
+flowchart LR
+    U["User Turn (Text, PDF, Image, Voice)"] --> G["GuardrailAgent (Prompt Guard 2)"]
+    G -->|flagged| B["BlockedResponseAgent"]
+    G -->|safe| V["VisionAnalysisAgent (Qwen Vision or Gemini Vision)"]
+    V --> R["RouterAgent (gpt-oss-20b or gemini-3.5-flash-lite)"]
+    R -->|rag_qa / vision_qa| H["HybridRetrievalAgent (bge-m3 + pgvector HNSW & GIN tsvector RRF, k=60)"]
+    R -->|direct_chat| S
+    H --> S["ADK LlmAgent Synthesis (Groq gpt-oss-120b OR Gemini 3.5 Flash -> Flash-Lite failover)"]
+    S --> E["LiveEvalAgent (Faithfulness Grader & Stage Latency Trace)"]
+```
+
+## Model & Retrieval Matrix
+
+| Stage | Groq Route (`llm_provider: "groq"`) | Gemini Route (`llm_provider: "gemini"`) |
+| --- | --- | --- |
+| Prompt Guardrail | `meta-llama/llama-prompt-guard-2-86m` | `meta-llama/llama-prompt-guard-2-86m` (optional when `GROQ_API_KEY` set) |
+| Speech-to-Text | `whisper-large-v3-turbo` | `whisper-large-v3-turbo` |
+| Vision / OCR | `qwen/qwen3.8-27b` | `gemini-3.5-flash` (fails over to `gemini-3.5-flash-lite`) |
+| Router & Live Faithfulness | `openai/gpt-oss-20b` | `gemini-3.5-flash-lite` |
+| Synthesis | `openai/gpt-oss-120b` via `LiteLlm` | `gemini-3.5-flash` via ADK `Gemini` (fails over to `gemini-3.5-flash-lite`) |
+| Embeddings | Local `BAAI/bge-m3` (`1024`-dim via `fastembed`) | Local `BAAI/bge-m3` (`1024`-dim via `fastembed`) |
+| Hybrid Search | `hybrid_search_chunks()` (HNSW cosine + GIN `tsvector`, RRF `k=60`, top `6`) | Same |
+
+## Repository Layout
+
+- `backend/`: FastAPI service, Google ADK agent pipeline (`app/adk/`), hybrid `pgvector` search, SHA-256 deduplicated ingestion, Groq & Gemini clients, and pytest unit suite.
+- `frontend/`: Light monochrome React 18 + TypeScript + Tailwind v4 workspace with live ADK stage stepper, `Groq` / `Gemini` provider switcher, inline `[1]` citation modal, and collapsible trace inspector (`EvalInspectorDrawer`).
+- `db/init.sql`: PostgreSQL 16 + `pgvector` schema (`conversations`, `messages`, `documents`, `document_chunks`, `message_eval_traces`) and `hybrid_search_chunks()`.
+- `evals/`: 20-case golden dataset (`6` text, `10` RAG, `4` injection), DeepEval + custom judge runner, and JSON/Markdown threshold gate reports.
 
 ## Quickstart (Docker Compose)
 
-1. Copy the environment template and set your Groq API key:
+1. Copy the environment template and add your API keys:
    ```bash
    cp .env.example .env
    ```
-2. Launch PostgreSQL (`pgvector`), FastAPI Backend, and React/Nginx Frontend:
+   Set `GROQ_API_KEY` and/or `GEMINI_API_KEY`. PostgreSQL exposes host port `5433` by default (`POSTGRES_HOST_PORT=5433`).
+2. Start PostgreSQL (`pgvector`), FastAPI backend, and Nginx/React frontend:
    ```bash
-   docker compose up -d --build
+   docker compose up -d --build --wait
    ```
-3. Open `http://localhost:3000` (API health check: `http://localhost:8000/api/v1/health`).
+3. Open `http://localhost:3000` (backend health endpoint: `http://localhost:8000/api/v1/health`).
 
-## Testing & Automated Evals
+## Verification & Evals
 
-- **Backend Unit & Routing Tests**:
+- **Backend unit suite & lint:**
   ```bash
-  cd backend && pytest -v
+  cd backend && pytest -v && ruff check app tests
   ```
-- **Eval Dataset & CI Gate Unit Tests**:
+- **Eval structure & CI gate tests (offline):**
   ```bash
   cd evals && pytest -v -m "not live_eval"
   ```
-- **Run Live 20-Case DeepEval CI Gate** (requires running stack + `GROQ_API_KEY`):
+- **Live 20-case DeepEval run (requires running stack + API key):**
   ```bash
   python -m evals.run_evals
   ```
-- **Playwright E2E Verification** (requires running stack at `http://localhost:3000` or `E2E_BASE_URL`):
+- **Frontend build & Playwright E2E:**
   ```bash
-  cd frontend && npm run test:e2e
+  cd frontend && npm run build && npx playwright test
   ```

@@ -1,1 +1,1 @@
-"""Google ADK orchestration layer replacing LangGraph end-to-end."""
+"""Google ADK multi-agent orchestration layer for Cairn."""

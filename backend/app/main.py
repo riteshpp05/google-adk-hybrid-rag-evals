@@ -88,9 +88,9 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(
-        title="Multimodal RAG Chatbot API",
-        version="0.2.0",
-        description="Enterprise Multimodal AI Chatbot orchestrated with Google ADK, Groq inference, pgvector RRF hybrid search, and automated evals",
+        title="Cairn API",
+        version="0.3.0",
+        description="Google ADK multi-agent workbench with Groq/Gemini routing, pgvector RRF hybrid search, and live claim verification.",
         lifespan=lifespan,
     )
 

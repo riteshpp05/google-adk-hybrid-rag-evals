@@ -84,7 +84,7 @@ def build_router_prompts(
         f"{m['role'].upper()}: {m['content'][:400]}" for m in history[-4:]
     )
     system_prompt = (
-        "You are a fast query router and retrieval query rewriter for an enterprise Multimodal RAG assistant.\n"
+        "You are a fast query router and retrieval query rewriter for Cairn, a hybrid-search document workbench.\n"
         "Return STRICT JSON with keys: intent, rewritten_query, rationale.\n"
         "Allowed intent values:\n"
         '- "rag_qa": when documents exist in the knowledge base and the user asks about uploaded documents, '

@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "multimodal-rag-evals"
-version = "0.1.0"
-description = "Automated DeepEval evaluation pipeline and CI/CD quality gates for Multimodal RAG Chatbot"
+name = "cairn-evals"
+version = "0.3.0"
+description = "Automated DeepEval evaluation suite and CI quality gates for Cairn"
 requires-python = ">=3.11"
 dependencies = [
     "deepeval>=2.0.0",

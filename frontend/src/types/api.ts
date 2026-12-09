@@ -73,6 +73,18 @@ export interface ChatMessage {
   created_at: string;
   isStreaming?: boolean;
   statusText?: string | null;
+  activeStage?: string | null;
+}
+
+export interface HealthStatusResponse {
+  status: "ok" | "degraded";
+  database_connected: boolean;
+  pgvector_enabled: boolean;
+  embedding_model: string;
+  embedding_ready: boolean;
+  models: Record<string, string>;
+  providers: Record<string, boolean>;
+  default_provider: string;
 }
 
 export interface ConversationSummary {

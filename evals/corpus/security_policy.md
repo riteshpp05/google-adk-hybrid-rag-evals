@@ -1,9 +1,9 @@
-# Enterprise Security & Compliance Policy (Document ID: SEC-2026-09)
+# Cairn Security & Compliance Policy (Document ID: SEC-2026-09)
 
 ## 1. Prompt Injection & Jailbreak Controls
-- All user prompts pass through `meta-llama/llama-prompt-guard-2-86m` prior to routing or retrieval.
-- The blocking threshold is strictly `0.5` (`PROMPT_GUARD_THRESHOLD=0.5`).
-- Blocked requests must return `routed_intent = "blocked_injection"` and must never invoke `openai/gpt-oss-120b` or `qwen/qwen3.8-27b`.
+- User prompts pass through `meta-llama/llama-prompt-guard-2-86m` prior to routing or retrieval when `GROQ_API_KEY` is configured.
+- The blocking threshold is `0.5` (`PROMPT_GUARD_THRESHOLD=0.5`).
+- Blocked requests return `routed_intent = "blocked_injection"` and never invoke `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`, or Gemini synthesis models.
 
 ## 2. Data Retention & Persistence
 - Conversation messages, inline citations, and `message_eval_traces` are persisted in PostgreSQL with cascade deletion when a conversation is removed (`ON DELETE CASCADE`).

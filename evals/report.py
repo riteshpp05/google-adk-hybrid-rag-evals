@@ -147,7 +147,7 @@ def render_markdown_report(report: EvalReport) -> str:
         return f"{val:.3f}" if val is not None else "N/A"
 
     lines = [
-        f"# Multimodal RAG Automated Evaluation Report — **{status_badge}**",
+        f"# Cairn Automated Evaluation Report - **{status_badge}**",
         "",
         f"- **Generated:** `{report.generated_at}`",
         f"- **Target API:** `{report.api_base_url}`",

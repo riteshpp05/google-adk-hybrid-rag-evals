@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { ChatMessage, CitationItem } from "../types/api";
+import { CairnMark } from "./CairnMark";
 import { MessageBubble } from "./MessageBubble";
 
 interface ChatAreaProps {
@@ -13,9 +14,9 @@ interface ChatAreaProps {
 }
 
 const DEFAULT_PROMPTS = [
-  "Summarize the key highlights from the uploaded documents.",
+  "Summarize the core metrics and holdings across the indexed documents.",
   "Compare risk ratios, expense ratios, and benchmark indices in the factsheet.",
-  "Drop an image or ask a reasoning question to inspect routing & TTFT.",
+  "Run a direct question or drop an image to trace routing and TTFT.",
 ];
 
 export function ChatArea({
@@ -45,17 +46,17 @@ export function ChatArea({
     return (
       <div className="flex flex-1 flex-col items-center justify-center px-4 py-12">
         <div className="w-full max-w-lg text-center">
-          <div className="mx-auto mb-5 flex h-9 w-9 items-center justify-center rounded-xl border border-zinc-200 bg-white shadow-2xs">
-            <span className="h-2.5 w-2.5 rounded-full bg-zinc-900" />
+          <div className="mx-auto mb-5 flex h-10 w-10 items-center justify-center rounded-xl border border-zinc-200 bg-white shadow-2xs">
+            <CairnMark className="h-5 w-5 text-zinc-900" />
           </div>
 
           <h1 className="text-xl font-semibold tracking-tight text-zinc-900">
-            What would you like to explore?
+            Cairn Workspace
           </h1>
           <p className="mt-1.5 text-sm text-zinc-500">
             {documentCount > 0
-              ? `${documentCount} indexed source${documentCount === 1 ? "" : "s"} ready for grounded Q&A, or drop PDFs, images, and voice.`
-              : "Drop PDFs or images, record voice, or start a conversation."}
+              ? `${documentCount} indexed source${documentCount === 1 ? "" : "s"} ready for cited Q&A, or attach images and voice below.`
+              : "Upload PDFs or images, record voice, or start a traced session."}
           </p>
 
           <div className="mt-7 space-y-2 text-left">

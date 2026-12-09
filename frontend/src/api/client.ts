@@ -5,6 +5,7 @@ import type {
   ConversationSummary,
   DocumentIngestResponse,
   DocumentOut,
+  HealthStatusResponse,
   ImageAttachmentIn,
   LlmProvider,
   SSEEventHandler,
@@ -25,6 +26,12 @@ async function parseErrorMessage(res: Response): Promise<string> {
     // ignore non-json error response
   }
   return `Request failed with status ${res.status}`;
+}
+
+export async function getHealth(): Promise<HealthStatusResponse> {
+  const res = await fetch(apiUrl("/api/v1/health"));
+  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  return res.json();
 }
 
 export async function listConversations(): Promise<ConversationSummary[]> {

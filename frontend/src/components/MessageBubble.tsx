@@ -31,6 +31,20 @@ function injectCitationLinks(text: string, citations: CitationItem[]): string {
     .join("");
 }
 
+const ADK_STAGES = [
+  { key: "guardrail", label: "Guard" },
+  { key: "routing", label: "Route" },
+  { key: "retrieval", label: "Search" },
+  { key: "generation", label: "Synthesize" },
+] as const;
+
+function resolveStageIndex(stage?: string | null): number {
+  if (!stage) return 0;
+  if (stage === "vision") return 0;
+  const idx = ADK_STAGES.findIndex((s) => s.key === stage);
+  return idx >= 0 ? idx : 0;
+}
+
 export function MessageBubble({
   message,
   isInspected,
@@ -75,6 +89,10 @@ export function MessageBubble({
   const markdownText = injectCitationLinks(message.content, message.citations);
   const trace = message.eval_trace;
   const isBlocked = trace?.guardrail_flagged;
+  const stageIdx = resolveStageIndex(message.activeStage);
+  const usedFailover =
+    trace?.active_model === "gemini-3.5-flash-lite" &&
+    trace?.router_model === "gemini-3.5-flash-lite";
 
   const handleCopy = async () => {
     if (!message.content) return;
@@ -90,20 +108,46 @@ export function MessageBubble({
         isBlocked ? "rounded-2xl border border-rose-200 bg-rose-50/70 px-4 py-3.5" : "py-1"
       }`}
     >
-      {/* Subtle Live Status (only shown during processing/blocked) */}
+      {/* Subtle Live ADK Stage Strip & Status (only shown during processing/blocked) */}
       {(message.statusText || isBlocked) && (
-        <div className="mb-2 flex items-center gap-2 text-xs text-zinc-500">
-          {isBlocked ? (
-            <>
-              <ShieldAlert className="h-3.5 w-3.5 text-rose-600" strokeWidth={1.75} />
-              <span className="font-medium text-rose-700">Blocked by Prompt Guard</span>
-            </>
-          ) : (
-            <>
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-zinc-400" />
-              <span>{message.statusText}</span>
-            </>
+        <div className="mb-2 space-y-1.5">
+          {message.isStreaming && !isBlocked && (
+            <div className="flex items-center gap-1 font-mono text-[10px] text-zinc-400">
+              {ADK_STAGES.map((stage, idx) => {
+                const done = idx < stageIdx;
+                const current = idx === stageIdx;
+                return (
+                  <span key={stage.key} className="inline-flex items-center gap-1">
+                    {idx > 0 && <span className="text-zinc-300">/</span>}
+                    <span
+                      className={
+                        current
+                          ? "font-medium text-zinc-900"
+                          : done
+                            ? "text-zinc-500"
+                            : "text-zinc-300"
+                      }
+                    >
+                      {stage.label}
+                    </span>
+                  </span>
+                );
+              })}
+            </div>
           )}
+          <div className="flex items-center gap-2 text-xs text-zinc-500">
+            {isBlocked ? (
+              <>
+                <ShieldAlert className="h-3.5 w-3.5 text-rose-600" strokeWidth={1.75} />
+                <span className="font-medium text-rose-700">Blocked by Prompt Guard</span>
+              </>
+            ) : (
+              <>
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-zinc-400" />
+                <span>{message.statusText}</span>
+              </>
+            )}
+          </div>
         </div>
       )}
 
@@ -200,10 +244,15 @@ export function MessageBubble({
                   ? "bg-zinc-900 text-white"
                   : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"
               }`}
-              title="Open Architecture & Eval Inspector"
+              title="Open Trace & Eval Inspector"
             >
               <Activity className="h-3 w-3" strokeWidth={1.6} />
               <span>Inspect</span>
+              {usedFailover && (
+                <span className="rounded bg-amber-100 px-1 py-px font-mono text-[9px] text-amber-800">
+                  failover
+                </span>
+              )}
               {trace?.ttft_ms !== null && trace?.ttft_ms !== undefined && (
                 <span className="font-mono text-[10px] opacity-75">
                   {Math.round(trace.ttft_ms)}ms
