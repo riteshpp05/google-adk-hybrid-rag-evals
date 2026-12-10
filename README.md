@@ -1,5 +1,7 @@
 # Cairn
 
+[![CI](https://github.com/riteshpp05/google-adk-hybrid-rag-evals/actions/workflows/ci.yml/badge.svg)](https://github.com/riteshpp05/google-adk-hybrid-rag-evals/actions/workflows/ci.yml)
+
 **Cairn** is a multi-agent hybrid RAG workbench built on **Google ADK (`google-adk`)**, dual inference routing (**Groq LPU** + **Google Gemini** with automatic failover), local **BAAI/bge-m3** embeddings, **PostgreSQL + pgvector** Reciprocal Rank Fusion retrieval, live per-turn faithfulness scoring, and an automated **DeepEval** CI gate.
 
 ## Problem & Design
