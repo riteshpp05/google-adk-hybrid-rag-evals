@@ -26,7 +26,7 @@ export function Sidebar({
   if (!isOpen) return null;
 
   return (
-    <aside className="flex h-full w-60 shrink-0 flex-col border-r border-zinc-200/80 bg-[#F9F9FB]">
+    <aside className="fixed inset-y-0 left-0 z-40 flex h-full w-60 shrink-0 flex-col border-r border-zinc-200/80 bg-[#F9F9FB] shadow-xl md:static md:z-auto md:shadow-none">
       {/* Header */}
       <div className="flex h-12 items-center justify-between px-3.5">
         <div className="flex items-center gap-2">

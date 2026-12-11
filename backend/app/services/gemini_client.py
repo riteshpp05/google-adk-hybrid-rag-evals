@@ -44,7 +44,11 @@ class GeminiService:
                 "GEMINI_API_KEY is not configured. Set a valid Gemini API key in .env."
             )
         if self._client is None:
-            self._client = genai.Client(api_key=api_key)
+            timeout_ms = int(self._settings.gemini_timeout_seconds * 1000)
+            self._client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(timeout=timeout_ms),
+            )
         return self._client
 
     def _make_retry_decorator(self):

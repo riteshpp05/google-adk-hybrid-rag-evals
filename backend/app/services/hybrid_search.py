@@ -40,9 +40,7 @@ class HybridSearchService:
         embed_ms = round((time.perf_counter() - embed_start) * 1000.0, 2)
 
         db_start = time.perf_counter()
-        async with self._db.connection() as conn, conn.cursor() as cur:
-            await cur.execute(
-                """
+        sql = """
                     SELECT
                         chunk_id,
                         document_id,
@@ -64,17 +62,26 @@ class HybridSearchService:
                         %s::int,
                         %s::int
                     )
-                    """,
-                (
-                    query_text,
-                    Vector(query_embedding),
-                    conversation_id,
-                    effective_top_k,
-                    self._settings.hybrid_search_rrf_k,
-                    self._settings.hybrid_search_candidate_limit,
-                ),
-            )
-            rows = await cur.fetchall()
+                    """
+        params = (
+            query_text,
+            Vector(query_embedding),
+            conversation_id,
+            effective_top_k,
+            self._settings.hybrid_search_rrf_k,
+            self._settings.hybrid_search_candidate_limit,
+        )
+        async with self._db.connection() as conn:
+            if hasattr(conn, "transaction"):
+                async with conn.transaction(), conn.cursor() as cur:
+                    # Ensure filtered HNSW scans keep pulling neighbors when scoped by conversation
+                    await cur.execute("SET LOCAL hnsw.iterative_scan = 'relaxed_order'")
+                    await cur.execute(sql, params)
+                    rows = await cur.fetchall()
+            else:
+                async with conn.cursor() as cur:
+                    await cur.execute(sql, params)
+                    rows = await cur.fetchall()
         retrieval_ms = round((time.perf_counter() - db_start) * 1000.0, 2)
 
         chunks: list[RetrievedChunkTelemetry] = []

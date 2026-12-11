@@ -46,7 +46,7 @@ export function EvalInspectorDrawer({
   return (
     <aside
       data-testid="eval-inspector-drawer"
-      className="flex h-full w-96 shrink-0 flex-col border-l border-zinc-200/80 bg-white"
+      className="fixed inset-y-0 right-0 z-40 flex h-full w-96 max-w-full shrink-0 flex-col border-l border-zinc-200/80 bg-white shadow-xl md:static md:z-auto md:shadow-none"
     >
       {/* Header */}
       <div className="flex h-12 items-center justify-between border-b border-zinc-200/80 px-4">

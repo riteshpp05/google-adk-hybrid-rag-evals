@@ -68,7 +68,7 @@ async def test_ingest_image_uses_vision_index_and_embeds(test_settings) -> None:
 
     mock_groq = MagicMock()
     mock_groq.analyze_images = AsyncMock(
-        return_value="Architecture diagram showing FastAPI, LangGraph, and pgvector."
+        return_value="Architecture diagram showing FastAPI, Google ADK, and pgvector."
     )
     mock_embeddings = MagicMock()
     mock_embeddings.embed_documents = AsyncMock(return_value=[[0.1] * 1024])

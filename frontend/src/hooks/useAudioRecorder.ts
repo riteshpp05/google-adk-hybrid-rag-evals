@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { transcribeAudio } from "../api/client";
 
 export function useAudioRecorder(onTranscript: (text: string) => void) {
@@ -87,6 +87,21 @@ export function useAudioRecorder(onTranscript: (text: string) => void) {
     chunksRef.current = [];
     setIsRecording(false);
     setElapsedSeconds(0);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearInterval(timerRef.current);
+      }
+      if (recorderRef.current) {
+        recorderRef.current.onstop = null;
+        if (recorderRef.current.state !== "inactive") {
+          recorderRef.current.stop();
+        }
+        recorderRef.current.stream.getTracks().forEach((t) => t.stop());
+      }
+    };
   }, []);
 
   return {

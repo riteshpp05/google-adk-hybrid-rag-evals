@@ -15,6 +15,9 @@ export function useConversations() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [documents, setDocuments] = useState<DocumentOut[]>([]);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+
+  const clearWorkspaceError = useCallback(() => setWorkspaceError(null), []);
 
   const refreshSidebar = useCallback(async (convId?: string | null) => {
     const [convs, docs] = await Promise.all([
@@ -23,22 +26,26 @@ export function useConversations() {
     ]);
     setConversations(convs);
     setDocuments(docs);
+    setWorkspaceError(null);
   }, []);
 
   useEffect(() => {
     refreshSidebar(activeConversationId).catch((err) => {
-      console.error("Failed to load initial workspace state:", err);
+      setWorkspaceError(err instanceof Error ? err.message : "Failed to load workspace data.");
     });
   }, [activeConversationId, refreshSidebar]);
 
   const selectConversation = useCallback(async (conversationId: string) => {
     setIsLoadingHistory(true);
+    setWorkspaceError(null);
     try {
       const detail = await getConversation(conversationId);
       setActiveConversationId(detail.id);
       setMessages(detail.messages);
       const docs = await listDocuments(detail.id);
       setDocuments(docs);
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : "Failed to load conversation.");
     } finally {
       setIsLoadingHistory(false);
     }
@@ -47,7 +54,12 @@ export function useConversations() {
   const startNewConversation = useCallback(() => {
     setActiveConversationId(null);
     setMessages([]);
-    listDocuments(null).then(setDocuments).catch(console.error);
+    setWorkspaceError(null);
+    listDocuments(null)
+      .then(setDocuments)
+      .catch((err) => {
+        setWorkspaceError(err instanceof Error ? err.message : "Failed to refresh files.");
+      });
   }, []);
 
   const ensureActiveConversationId = useCallback(
@@ -63,23 +75,28 @@ export function useConversations() {
 
   const removeConversation = useCallback(
     async (conversationId: string) => {
-      await deleteConversation(conversationId);
-      setConversations((prev) => prev.filter((c) => c.id !== conversationId));
-      if (activeConversationId === conversationId) {
-        setActiveConversationId(null);
-        setMessages([]);
+      try {
+        await deleteConversation(conversationId);
+        setConversations((prev) => prev.filter((c) => c.id !== conversationId));
+        if (activeConversationId === conversationId) {
+          setActiveConversationId(null);
+          setMessages([]);
+        }
+      } catch (err) {
+        setWorkspaceError(err instanceof Error ? err.message : "Failed to delete conversation.");
       }
     },
     [activeConversationId]
   );
 
-  const removeDocument = useCallback(
-    async (documentId: string) => {
+  const removeDocument = useCallback(async (documentId: string) => {
+    try {
       await deleteDocument(documentId);
       setDocuments((prev) => prev.filter((d) => d.id !== documentId));
-    },
-    []
-  );
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : "Failed to delete document.");
+    }
+  }, []);
 
   return {
     conversations,
@@ -90,6 +107,8 @@ export function useConversations() {
     documents,
     setDocuments,
     isLoadingHistory,
+    workspaceError,
+    clearWorkspaceError,
     refreshSidebar,
     selectConversation,
     startNewConversation,

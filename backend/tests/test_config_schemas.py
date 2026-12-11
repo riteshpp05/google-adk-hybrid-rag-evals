@@ -18,6 +18,13 @@ def test_settings_rejects_invalid_pool_sizes() -> None:
         Settings(db_pool_min_size=5, db_pool_max_size=2)
 
 
+def test_settings_requires_bearer_token_in_production() -> None:
+    with pytest.raises(ValidationError):
+        Settings(app_env="production", api_bearer_token="")
+    prod = Settings(app_env="production", api_bearer_token="cairn-prod-token")
+    assert prod.api_bearer_token == "cairn-prod-token"
+
+
 def test_image_attachment_strips_data_uri_prefix() -> None:
     img = ImageAttachmentIn(
         filename="diagram.png",

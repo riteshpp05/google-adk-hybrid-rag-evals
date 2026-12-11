@@ -12,9 +12,22 @@ import type {
 } from "../types/api";
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
+const API_TOKEN = (import.meta.env.VITE_API_BEARER_TOKEN ?? "").trim();
 
 function apiUrl(path: string): string {
   return `${API_BASE}${path}`;
+}
+
+async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (API_TOKEN && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${API_TOKEN}`);
+  }
+  const res = await fetch(apiUrl(path), { ...init, headers });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return res;
 }
 
 async function parseErrorMessage(res: Response): Promise<string> {
@@ -29,44 +42,36 @@ async function parseErrorMessage(res: Response): Promise<string> {
 }
 
 export async function getHealth(): Promise<HealthStatusResponse> {
-  const res = await fetch(apiUrl("/api/v1/health"));
-  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  const res = await apiFetch("/api/v1/health");
   return res.json();
 }
 
 export async function listConversations(): Promise<ConversationSummary[]> {
-  const res = await fetch(apiUrl("/api/v1/conversations"));
-  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  const res = await apiFetch("/api/v1/conversations");
   return res.json();
 }
 
 export async function createConversation(title = "New Conversation"): Promise<ConversationSummary> {
-  const res = await fetch(apiUrl("/api/v1/conversations"), {
+  const res = await apiFetch("/api/v1/conversations", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title }),
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res));
   return res.json();
 }
 
 export async function getConversation(conversationId: string): Promise<ConversationDetail> {
-  const res = await fetch(apiUrl(`/api/v1/conversations/${conversationId}`));
-  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  const res = await apiFetch(`/api/v1/conversations/${conversationId}`);
   return res.json();
 }
 
 export async function deleteConversation(conversationId: string): Promise<void> {
-  const res = await fetch(apiUrl(`/api/v1/conversations/${conversationId}`), {
-    method: "DELETE",
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  await apiFetch(`/api/v1/conversations/${conversationId}`, { method: "DELETE" });
 }
 
 export async function listDocuments(conversationId?: string | null): Promise<DocumentOut[]> {
   const query = conversationId ? `?conversation_id=${encodeURIComponent(conversationId)}` : "";
-  const res = await fetch(apiUrl(`/api/v1/documents${query}`));
-  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  const res = await apiFetch(`/api/v1/documents${query}`);
   const data = (await res.json()) as { documents: DocumentOut[] };
   return data.documents;
 }
@@ -80,19 +85,15 @@ export async function ingestDocument(
   if (conversationId) {
     form.append("conversation_id", conversationId);
   }
-  const res = await fetch(apiUrl("/api/v1/documents/ingest"), {
+  const res = await apiFetch("/api/v1/documents/ingest", {
     method: "POST",
     body: form,
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res));
   return res.json();
 }
 
 export async function deleteDocument(documentId: string): Promise<void> {
-  const res = await fetch(apiUrl(`/api/v1/documents/${documentId}`), {
-    method: "DELETE",
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  await apiFetch(`/api/v1/documents/${documentId}`, { method: "DELETE" });
 }
 
 export async function transcribeAudio(
@@ -101,11 +102,10 @@ export async function transcribeAudio(
 ): Promise<AudioTranscriptionResponse> {
   const form = new FormData();
   form.append("file", audioBlob, filename);
-  const res = await fetch(apiUrl("/api/v1/audio/transcribe"), {
+  const res = await apiFetch("/api/v1/audio/transcribe", {
     method: "POST",
     body: form,
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res));
   return res.json();
 }
 
@@ -120,16 +120,12 @@ export async function streamChat(
   handlers: SSEEventHandler,
   signal: AbortSignal
 ): Promise<void> {
-  const res = await fetch(apiUrl("/api/v1/chat/stream"), {
+  const res = await apiFetch("/api/v1/chat/stream", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
     signal,
   });
-
-  if (!res.ok) {
-    throw new Error(await parseErrorMessage(res));
-  }
   if (!res.body) {
     throw new Error("Streaming response body is unavailable.");
   }
@@ -156,7 +152,8 @@ export async function streamChat(
     let data: Record<string, unknown>;
     try {
       data = JSON.parse(payloadStr);
-    } catch {
+    } catch (err) {
+      console.warn("Skipped malformed SSE frame:", eventName, err);
       return;
     }
 

@@ -11,8 +11,10 @@ logger = logging.getLogger(__name__)
 
 
 async def _configure_connection(conn: AsyncConnection) -> None:
-    """Register pgvector codecs and dict row factory for each new pooled connection."""
+    """Register pgvector codecs, statement timeout, and dict row factory per connection."""
     await register_vector_async(conn)
+    await conn.execute("SET statement_timeout = 15000")
+    await conn.commit()
     conn.row_factory = dict_row
 
 
@@ -32,6 +34,7 @@ class DatabasePool:
             conninfo=self._dsn,
             min_size=self._min_size,
             max_size=self._max_size,
+            timeout=10.0,
             open=False,
             configure=_configure_connection,
         )

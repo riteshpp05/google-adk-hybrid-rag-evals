@@ -1,4 +1,4 @@
-import { Activity, PanelLeft } from "lucide-react";
+import { Activity, PanelLeft, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { getHealth } from "./api/client";
 import { ChatArea } from "./components/ChatArea";
@@ -19,6 +19,8 @@ export function App() {
     setMessages,
     documents,
     isLoadingHistory,
+    workspaceError,
+    clearWorkspaceError,
     refreshSidebar,
     selectConversation,
     startNewConversation,
@@ -27,7 +29,9 @@ export function App() {
     removeDocument,
   } = useConversations();
 
-  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 768 : true
+  );
   const [isInspectorOpen, setIsInspectorOpen] = useState(false);
   const [inspectedMessageId, setInspectedMessageId] = useState<string | null>(null);
   const [activeCitation, setActiveCitation] = useState<CitationItem | null>(null);
@@ -154,6 +158,23 @@ export function App() {
             </button>
           </div>
         </header>
+
+        {workspaceError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between border-b border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700"
+          >
+            <span>{workspaceError}</span>
+            <button
+              type="button"
+              aria-label="Dismiss error"
+              onClick={clearWorkspaceError}
+              className="rounded p-0.5 text-rose-500 transition hover:bg-rose-100 hover:text-rose-800"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         <ChatArea
           messages={messages}

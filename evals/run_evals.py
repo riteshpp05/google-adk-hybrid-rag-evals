@@ -41,6 +41,7 @@ async def _stream_chat_turn(
     *,
     conversation_id: str | None,
     message: str,
+    llm_provider: str = "groq",
 ) -> dict[str, Any]:
     """Execute one streaming chat request and parse SSE frames into structured metrics."""
     started = time.perf_counter()
@@ -55,7 +56,11 @@ async def _stream_chat_turn(
     async with client.stream(
         "POST",
         "/api/v1/chat/stream",
-        json={"conversation_id": conversation_id, "message": message},
+        json={
+            "conversation_id": conversation_id,
+            "message": message,
+            "llm_provider": llm_provider,
+        },
         timeout=120.0,
     ) as resp:
         resp.raise_for_status()
@@ -142,9 +147,14 @@ async def run_evaluation_suite(
         include_reason=True,
     )
 
+    eval_provider = os.getenv("EVAL_PROVIDER", os.getenv("DEFAULT_LLM_PROVIDER", "groq"))
+    api_token = os.getenv("API_BEARER_TOKEN", "").strip()
+    client_headers = {"Authorization": f"Bearer {api_token}"} if api_token else {}
     results: list[EvalCaseResult] = []
 
-    async with httpx.AsyncClient(base_url=base_url, timeout=60.0) as client:
+    async with httpx.AsyncClient(
+        base_url=base_url, headers=client_headers, timeout=60.0
+    ) as client:
         health = await client.get("/api/v1/health")
         health.raise_for_status()
 
@@ -175,6 +185,7 @@ async def run_evaluation_suite(
                     client,
                     conversation_id=target_conv_id,
                     message=item["input"],
+                    llm_provider=eval_provider,
                 )
                 if turn.get("conversation_id") and turn["conversation_id"] not in temp_conv_ids:
                     temp_conv_ids.append(turn["conversation_id"])

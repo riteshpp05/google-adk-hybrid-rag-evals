@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 
 from app.core.config import Settings
 from app.schemas.chat import RetrievedChunkTelemetry
@@ -51,8 +52,8 @@ class LiveEvalService:
                 f"[{chunk.index}] ({chunk.filename}{page_info})\n{chunk.content.strip()}"
             )
 
-        if not context_blocks:
-            # Direct conversation without RAG or image evidence has no retrieval ground truth
+        if not context_blocks or not assistant_response.strip():
+            # Direct conversation or empty output has no retrieval evidence to verify
             return None
 
         system_prompt = (
@@ -97,9 +98,23 @@ class LiveEvalService:
             else:
                 score = 1.0
 
+            valid_indices = {c.index for c in retrieved_chunks}
+            cited_nums = {
+                int(m[0] or m[1])
+                for m in re.findall(r"\[(\d+)\]|【(\d+)(?:†[^】]*)?】", assistant_response)
+            }
+            invalid_refs = sorted(cited_nums - valid_indices) if valid_indices else []
+            reason_text = str(
+                parsed.get("reason") or "Faithfulness evaluated against retrieved evidence."
+            ).strip()
+            if invalid_refs:
+                score = max(0.0, min(score, 1.0 - 0.25 * len(invalid_refs)))
+                bad_refs = ", ".join(f"[{n}]" for n in invalid_refs)
+                reason_text = f"{reason_text} Out-of-range citation(s): {bad_refs}."
+
             return FaithfulnessResult(
                 score=round(score, 3),
-                reason=str(parsed.get("reason") or "Faithfulness evaluated against retrieved evidence.").strip(),
+                reason=reason_text,
                 supported_claims=supported_claims,
                 total_claims=total_claims,
             )

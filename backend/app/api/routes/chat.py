@@ -2,7 +2,7 @@ import asyncio
 import logging
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 
 from app.adk.state import (
@@ -27,9 +27,11 @@ router = APIRouter(prefix="/api/v1", tags=["chat"])
 
 @router.get("/conversations", response_model=list[ConversationSummary])
 async def list_conversations(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     container: ServiceContainer = Depends(get_container),
 ) -> list[ConversationSummary]:
-    return await container.persistence.list_conversations()
+    return await container.persistence.list_conversations(limit=limit, offset=offset)
 
 
 @router.post("/conversations", response_model=ConversationSummary, status_code=201)
@@ -59,6 +61,7 @@ async def delete_conversation(
 
 @router.post("/chat/stream")
 async def stream_chat(
+    request: Request,
     payload: ChatStreamRequest,
     container: ServiceContainer = Depends(get_container),
 ) -> StreamingResponse:
@@ -103,10 +106,16 @@ async def stream_chat(
                 llm_provider=provider,
                 request_id=request_id,
             ):
+                if await request.is_disconnected():
+                    logger.info("Client disconnected during stream %s", request_id)
+                    return
                 if sse_evt is not None:
                     yield sse_evt.to_sse_frame()
                 if maybe_state is not None:
                     final_state = maybe_state
+
+            if not final_state:
+                return
 
             eval_trace = to_eval_trace_payload(final_state)
             citations = extract_citations(final_state)
@@ -138,11 +147,14 @@ async def stream_chat(
                 event="error",
                 data={"code": exc.code, "message": exc.message},
             ).to_sse_frame()
-        except Exception as exc:
-            logger.exception("Unhandled error during ADK chat streaming")
+        except Exception:
+            logger.exception("Unhandled error during ADK chat streaming (request_id=%s)", request_id)
             yield SSEEvent(
                 event="error",
-                data={"code": "stream_failure", "message": str(exc)},
+                data={
+                    "code": "stream_failure",
+                    "message": f"Internal processing error (request_id={request_id}).",
+                },
             ).to_sse_frame()
 
     return StreamingResponse(

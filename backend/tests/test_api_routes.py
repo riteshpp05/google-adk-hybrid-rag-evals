@@ -15,6 +15,8 @@ from app.adk.runner import AdkChatRuntime
 from app.api.dependencies import ServiceContainer
 from app.api.routes import audio, chat, documents, health
 from app.core.exceptions import register_exception_handlers
+from app.main import register_http_middlewares
+from app.schemas.document import DocumentIngestResponse, DocumentOut
 from app.schemas.eval import FaithfulnessResult
 from app.services.groq_client import RouteDecision
 
@@ -90,10 +92,31 @@ def _build_test_app(test_settings) -> FastAPI:
     msg_id = uuid4()
     persistence = MagicMock()
     persistence.ensure_conversation = AsyncMock(return_value=conv_id)
+    persistence.create_conversation = AsyncMock()
+    persistence.list_conversations = AsyncMock(return_value=[])
+    persistence.list_documents = AsyncMock(return_value=[])
     persistence.get_recent_history = AsyncMock(return_value=[])
     persistence.has_accessible_documents = AsyncMock(return_value=False)
     persistence.insert_message = AsyncMock(return_value=msg_id)
     persistence.insert_eval_trace = AsyncMock()
+
+    ingestion = MagicMock()
+    ingestion.ingest_bytes = AsyncMock(
+        return_value=DocumentIngestResponse(
+            document=DocumentOut(
+                id=uuid4(),
+                filename="note.txt",
+                content_type="text/plain",
+                file_size_bytes=5,
+                chunk_count=1,
+                status="indexed",
+                created_at="2026-01-01T00:00:00Z",
+                updated_at="2026-01-01T00:00:00Z",
+            ),
+            chunks_created=1,
+            ingestion_latency_ms=1.0,
+        )
+    )
 
     stub_llm = _RouteTestLlm(model="stub-primary")
     orchestrator = build_adk_orchestrator(
@@ -116,7 +139,7 @@ def _build_test_app(test_settings) -> FastAPI:
         groq=groq,
         gemini=gemini,
         search=search,
-        ingestion=MagicMock(),
+        ingestion=ingestion,
         persistence=persistence,
         live_eval=live_eval,
         adk_runtime=adk_runtime,
@@ -181,3 +204,72 @@ async def test_chat_stream_sse_supports_gemini_provider(test_settings) -> None:
         assert test_settings.gemini_primary_model in raw
         assert "Hello " in raw
         assert "event: done" in raw
+
+
+@pytest.mark.asyncio
+async def test_bounded_uploads_reject_oversized_and_invalid_files(test_settings) -> None:
+    tiny_settings = test_settings.model_copy(update={"max_upload_size_mb": 1})
+    app = _build_test_app(tiny_settings)
+    transport = httpx.ASGITransport(app=app)
+    oversized = b"x" * (1024 * 1024 + 128)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        doc_res = await client.post(
+            "/api/v1/documents/ingest",
+            files={"file": ("huge.txt", oversized, "text/plain")},
+        )
+        assert doc_res.status_code == 413
+        app.state.container.ingestion.ingest_bytes.assert_not_awaited()
+
+        bad_audio = await client.post(
+            "/api/v1/audio/transcribe",
+            files={"file": ("archive.zip", b"PK\x03\x04", "application/zip")},
+        )
+        assert bad_audio.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_auth_and_rate_limit_middlewares(test_settings) -> None:
+    secured = test_settings.model_copy(update={"api_bearer_token": "top-secret", "rate_limit_rpm": 1})
+    app = _build_test_app(secured)
+    register_http_middlewares(app, secured)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.get("/api/v1/health")).status_code == 200
+        unauth = await client.get("/api/v1/conversations")
+        assert unauth.status_code == 401
+
+        authed = await client.get(
+            "/api/v1/conversations",
+            headers={"Authorization": "Bearer top-secret"},
+        )
+        assert authed.status_code == 200
+
+        first = await client.post(
+            "/api/v1/audio/transcribe",
+            headers={"Authorization": "Bearer top-secret"},
+            files={"file": ("voice.webm", b"RIFF0000WAVE", "audio/webm")},
+        )
+        assert first.status_code == 200
+
+        limited = await client.post(
+            "/api/v1/audio/transcribe",
+            headers={"Authorization": "Bearer top-secret"},
+            files={"file": ("voice.webm", b"RIFF0000WAVE", "audio/webm")},
+        )
+        assert limited.status_code == 429
+        assert limited.headers.get("Retry-After") == "60"
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_sanitizes_internal_errors(test_settings) -> None:
+    app = _build_test_app(test_settings)
+    app.state.container.adk_runtime.stream_turn = MagicMock(
+        side_effect=RuntimeError("SECRET_DB_DSN=postgresql://user:pass@host/db")
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.post("/api/v1/chat/stream", json={"message": "hello"})
+        assert res.status_code == 200
+        assert "event: error" in res.text
+        assert "SECRET_DB_DSN" not in res.text
+        assert "Internal processing error" in res.text

@@ -51,7 +51,9 @@ class PersistenceService:
         created = await self.create_conversation(title=clean_title)
         return created.id
 
-    async def list_conversations(self, limit: int = 50) -> list[ConversationSummary]:
+    async def list_conversations(
+        self, limit: int = 50, offset: int = 0
+    ) -> list[ConversationSummary]:
         async with self._db.connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 """
@@ -65,9 +67,9 @@ class PersistenceService:
                     LEFT JOIN messages m ON m.conversation_id = c.id
                     GROUP BY c.id
                     ORDER BY c.updated_at DESC
-                    LIMIT %s
+                    LIMIT %s OFFSET %s
                     """,
-                (limit,),
+                (limit, offset),
             )
             rows = await cur.fetchall()
         return [ConversationSummary(**row) for row in rows]
@@ -264,7 +266,12 @@ class PersistenceService:
             row = await cur.fetchone()
         return bool(row["has_docs"]) if row else False
 
-    async def list_documents(self, conversation_id: UUID | None = None) -> list[DocumentOut]:
+    async def list_documents(
+        self,
+        conversation_id: UUID | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[DocumentOut]:
         async with self._db.connection() as conn, conn.cursor() as cur:
             if conversation_id is None:
                 await cur.execute(
@@ -275,7 +282,9 @@ class PersistenceService:
                         WHERE d.conversation_id IS NULL
                         GROUP BY d.id
                         ORDER BY d.created_at DESC
-                        """
+                        LIMIT %s OFFSET %s
+                        """,
+                    (limit, offset),
                 )
             else:
                 await cur.execute(
@@ -286,11 +295,23 @@ class PersistenceService:
                         WHERE d.conversation_id IS NULL OR d.conversation_id = %s
                         GROUP BY d.id
                         ORDER BY d.created_at DESC
+                        LIMIT %s OFFSET %s
                         """,
-                    (conversation_id,),
+                    (conversation_id, limit, offset),
                 )
             rows = await cur.fetchall()
         return [DocumentOut(**row) for row in rows]
+
+    async def prune_expired_traces(self, retention_days: int = 90) -> int:
+        """Delete eval traces older than retention_days in accordance with SEC-2026-09."""
+        async with self._db.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM message_eval_traces WHERE created_at < NOW() - make_interval(days => %s)",
+                (retention_days,),
+            )
+            deleted = max(0, cur.rowcount or 0)
+            await conn.commit()
+        return deleted
 
     async def delete_document(self, document_id: UUID) -> None:
         async with self._db.connection() as conn, conn.cursor() as cur:

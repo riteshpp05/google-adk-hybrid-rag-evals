@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import json
@@ -13,10 +14,11 @@ from pypdf import PdfReader
 
 from app.core.config import Settings
 from app.core.database import DatabasePool
-from app.core.exceptions import PayloadTooLargeError, ValidationDomainError
+from app.core.exceptions import ConfigurationError, PayloadTooLargeError, ValidationDomainError
 from app.schemas.chat import ImageAttachmentIn
 from app.schemas.document import DocumentIngestResponse, DocumentOut
 from app.services.embeddings import EmbeddingService
+from app.services.gemini_client import GeminiService
 from app.services.groq_client import GroqService
 
 logger = logging.getLogger(__name__)
@@ -164,10 +166,12 @@ class IngestionService:
         embeddings: EmbeddingService,
         groq: GroqService,
         settings: Settings,
+        gemini: GeminiService | None = None,
     ) -> None:
         self._db = db
         self._embeddings = embeddings
         self._groq = groq
+        self._gemini = gemini
         self._settings = settings
 
     async def ingest_bytes(
@@ -204,7 +208,9 @@ class IngestionService:
         doc_metadata: dict[str, object] = {"source_type": content_type}
 
         if content_type in SUPPORTED_PDF_MIME:
-            drafts, page_count = self._extract_pdf_chunks(file_bytes, filename)
+            drafts, page_count = await asyncio.to_thread(
+                self._extract_pdf_chunks, file_bytes, filename
+            )
         elif content_type in SUPPORTED_TEXT_MIME:
             text = file_bytes.decode("utf-8", errors="replace")
             drafts = chunk_text(
@@ -219,19 +225,30 @@ class IngestionService:
         elif content_type in SUPPORTED_IMAGE_MIME:
             encoded_b64, dims = _normalize_image_for_vision(file_bytes, content_type)
             doc_metadata.update(dims)
-            vision_summary = await self._groq.analyze_images(
-                prompt=(
-                    f"Create a thorough visual and OCR index description for uploaded file '{filename}' "
-                    "so users can search and ask detailed questions about its contents."
-                ),
-                images=[
-                    ImageAttachmentIn(
-                        filename=filename,
-                        mime_type=content_type,  # type: ignore[arg-type]
-                        data_base64=encoded_b64,
-                    )
-                ],
+            vision_prompt = (
+                f"Create a thorough visual and OCR index description for uploaded file '{filename}' "
+                "so users can search and ask detailed questions about its contents."
             )
+            img_payload = [
+                ImageAttachmentIn(
+                    filename=filename,
+                    mime_type=content_type,  # type: ignore[arg-type]
+                    data_base64=encoded_b64,
+                )
+            ]
+            use_gemini = (
+                self._settings.default_llm_provider == "gemini"
+                or not self._settings.groq_api_key.strip()
+            ) and self._gemini is not None
+            if use_gemini and self._gemini is not None:
+                vision_summary = await self._gemini.analyze_images(prompt=vision_prompt, images=img_payload)
+            else:
+                try:
+                    vision_summary = await self._groq.analyze_images(prompt=vision_prompt, images=img_payload)
+                except ConfigurationError:
+                    if self._gemini is None:
+                        raise
+                    vision_summary = await self._gemini.analyze_images(prompt=vision_prompt, images=img_payload)
             if not vision_summary.strip():
                 raise ValidationDomainError(f"Vision model extracted no content from '{filename}'.")
             drafts = chunk_text(
@@ -374,8 +391,20 @@ class IngestionService:
             assert doc_row is not None
             document_id = doc_row["id"]
 
-            for draft, vec in zip(drafts, vectors, strict=True):
-                await cur.execute(
+            chunk_rows = [
+                (
+                    document_id,
+                    draft.chunk_index,
+                    draft.page_number,
+                    draft.content,
+                    draft.token_count,
+                    vec,
+                    json.dumps(draft.metadata),
+                )
+                for draft, vec in zip(drafts, vectors, strict=True)
+            ]
+            if chunk_rows:
+                await cur.executemany(
                     """
                     INSERT INTO document_chunks (
                         document_id, chunk_index, page_number, content,
@@ -383,15 +412,7 @@ class IngestionService:
                     )
                     VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
                     """,
-                    (
-                        document_id,
-                        draft.chunk_index,
-                        draft.page_number,
-                        draft.content,
-                        draft.token_count,
-                        vec,
-                        json.dumps(draft.metadata),
-                    ),
+                    chunk_rows,
                 )
 
         return DocumentOut(**doc_row, chunk_count=len(drafts))

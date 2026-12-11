@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     backend_host: str = "0.0.0.0"
     backend_port: int = Field(default=8000, ge=1, le=65535)
+    api_bearer_token: str = Field(default="", repr=False)
+    rate_limit_rpm: int = Field(default=60, ge=0, le=10000)
+    trace_retention_days: int = Field(default=90, ge=1, le=3650)
     cors_origins: list[str] = Field(
         default_factory=lambda: [
             "http://localhost:5173",
@@ -72,6 +75,8 @@ class Settings(BaseSettings):
             raise ValueError("chunk_overlap_chars must be strictly less than chunk_size_chars")
         if self.db_pool_max_size < self.db_pool_min_size:
             raise ValueError("db_pool_max_size must be >= db_pool_min_size")
+        if self.app_env == "production" and not self.api_bearer_token.strip():
+            raise ValueError("api_bearer_token must be configured when app_env is 'production'")
         return self
 
     @property

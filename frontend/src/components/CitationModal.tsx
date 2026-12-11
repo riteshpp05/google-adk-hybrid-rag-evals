@@ -1,5 +1,5 @@
 import { FileText, X } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import type { CitationItem } from "../types/api";
 
 interface CitationModalProps {
@@ -8,13 +8,20 @@ interface CitationModalProps {
 }
 
 export function CitationModal({ citation, onClose }: CitationModalProps) {
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
   useEffect(() => {
     if (!citation) return;
+    const prevFocus = document.activeElement as HTMLElement | null;
+    closeBtnRef.current?.focus();
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      prevFocus?.focus?.();
+    };
   }, [citation, onClose]);
 
   if (!citation) return null;
@@ -26,6 +33,9 @@ export function CitationModal({ citation, onClose }: CitationModalProps) {
     >
       <div
         data-testid="citation-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="citation-modal-title"
         className="w-full max-w-lg rounded-2xl border border-zinc-200 bg-white p-5 shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -35,12 +45,15 @@ export function CitationModal({ citation, onClose }: CitationModalProps) {
               [{citation.index}]
             </span>
             <FileText className="h-4 w-4 text-zinc-400" strokeWidth={1.6} />
-            <h3 className="text-sm font-medium text-zinc-900">{citation.filename}</h3>
+            <h3 id="citation-modal-title" className="text-sm font-medium text-zinc-900">
+              {citation.filename}
+            </h3>
             {citation.page_number && (
               <span className="text-xs text-zinc-400">p.{citation.page_number}</span>
             )}
           </div>
           <button
+            ref={closeBtnRef}
             type="button"
             aria-label="Close citation"
             onClick={onClose}
