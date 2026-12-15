@@ -23,7 +23,7 @@ flowchart LR
     V -->|safe| R["RouterAgent (gpt-oss-20b or gemini-3.5-flash-lite)"]
     R -->|rag_qa / vision_qa| H["HybridRetrievalAgent (bge-m3 + pgvector HNSW & GIN tsvector RRF, k=60)"]
     R -->|direct_chat| S
-    H --> S["LlmAgent Synthesis (Groq gpt-oss-120b or Gemini 3.5 Flash + Failover)"]
+    H --> S["LlmAgent Synthesis (+ search_knowledge_base FunctionTool & Failover)"]
     S --> E["LiveEvalAgent (Claim Judge & Deterministic Citation Range Check)"]
 ```
 
@@ -80,7 +80,7 @@ Streaming SSE event sequence (`POST /api/v1/chat/stream`):
 ├── .github/workflows/ci.yml      # CI: backend lint+unit, pgvector integration, offline evals, Vite build
 ├── backend/
 │   ├── app/
-│   │   ├── adk/                  # Google ADK agents, streaming runner, typed session state keys
+│   │   ├── adk/                  # Google ADK agents, search FunctionTool, streaming runner, state keys
 │   │   ├── api/                  # FastAPI routes (chat, documents, audio, health) & bounded upload helpers
 │   │   ├── core/                 # Pydantic Settings, DatabasePool, structured JSON logging, AppError handlers
 │   │   ├── schemas/              # Request/response & SSE frame contracts

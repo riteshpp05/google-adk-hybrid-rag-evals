@@ -550,3 +550,252 @@ async def test_live_eval_penalizes_out_of_range_citations(test_settings) -> None
     assert result is not None
     assert result.score <= 0.75
     assert "[9]" in result.reason
+
+
+class _ToolCallingAdkLlm(BaseLlm):
+    """Test BaseLlm emitting one FunctionCall round before streaming the grounded answer."""
+
+    seen_requests: list[LlmRequest] = []
+    tool_query: str = "Bajaj Finserv expense ratio"
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        self.seen_requests.append(llm_request)
+        if len(self.seen_requests) == 1:
+            fc = types.Part.from_function_call(
+                name="search_knowledge_base",
+                args={"query": self.tool_query, "top_k": 3},
+            )
+            yield LlmResponse(
+                content=types.Content(role="model", parts=[fc]),
+                partial=False,
+                usage_metadata=types.GenerateContentResponseUsageMetadata(
+                    prompt_token_count=80,
+                    candidates_token_count=15,
+                    total_token_count=95,
+                ),
+            )
+            return
+
+        answer_parts = ["Expense ratio ", "is 1.45% [2]."]
+        if stream:
+            for part in answer_parts:
+                yield LlmResponse(
+                    content=types.Content(
+                        role="model", parts=[types.Part.from_text(text=part)]
+                    ),
+                    partial=True,
+                )
+        yield LlmResponse(
+            content=types.Content(
+                role="model", parts=[types.Part.from_text(text="".join(answer_parts))]
+            ),
+            partial=False,
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=120,
+                candidates_token_count=10,
+                total_token_count=130,
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_adk_agentic_search_function_tool_merges_second_hop_chunks(test_settings) -> None:
+    doc_id = uuid4()
+    conv_id = uuid4()
+    chunk1_id = uuid4()
+    chunk2_id = uuid4()
+
+    chunk1 = RetrievedChunkTelemetry(
+        index=1,
+        chunk_id=chunk1_id,
+        document_id=doc_id,
+        filename="factsheet.pdf",
+        page_number=1,
+        chunk_index=0,
+        content="Fund overview and AUM summary.",
+        vector_similarity=0.84,
+        vector_rank=1,
+        fts_score=0.41,
+        fts_rank=1,
+        rrf_score=0.031,
+    )
+    cit1 = CitationItem(
+        index=1,
+        chunk_id=chunk1_id,
+        document_id=doc_id,
+        filename="factsheet.pdf",
+        page_number=1,
+        chunk_index=0,
+        excerpt="Fund overview and AUM summary.",
+        rrf_score=0.031,
+        vector_similarity=0.84,
+        fts_score=0.41,
+    )
+
+    chunk2 = RetrievedChunkTelemetry(
+        index=1,
+        chunk_id=chunk2_id,
+        document_id=doc_id,
+        filename="factsheet.pdf",
+        page_number=12,
+        chunk_index=18,
+        content="Regular plan expense ratio is 1.45%.",
+        vector_similarity=0.92,
+        vector_rank=1,
+        fts_score=0.68,
+        fts_rank=1,
+        rrf_score=0.034,
+    )
+    cit2 = CitationItem(
+        index=1,
+        chunk_id=chunk2_id,
+        document_id=doc_id,
+        filename="factsheet.pdf",
+        page_number=12,
+        chunk_index=18,
+        excerpt="Regular plan expense ratio is 1.45%.",
+        rrf_score=0.034,
+        vector_similarity=0.92,
+        fts_score=0.68,
+    )
+
+    groq = MagicMock()
+    groq.check_prompt_guard = AsyncMock(return_value=(0.01, False))
+    groq.route_and_rewrite = AsyncMock(
+        return_value=RouteDecision(
+            intent="rag_qa",
+            rewritten_query="Bajaj fund overview",
+            rationale="Document question.",
+        )
+    )
+
+    # First call: pass-1 retrieval returns chunk1. Second call: FunctionTool returns duplicate chunk1 + new chunk2.
+    search = MagicMock()
+    search.search = AsyncMock(
+        side_effect=[
+            ([chunk1], [cit1], {"embedding_ms": 5.0, "retrieval_ms": 4.0}),
+            ([chunk1, chunk2], [cit1, cit2], {"embedding_ms": 6.0, "retrieval_ms": 3.0}),
+        ]
+    )
+
+    live_eval = MagicMock()
+    live_eval.score_faithfulness = AsyncMock(
+        return_value=FaithfulnessResult(
+            score=1.0,
+            reason="Supported by [2].",
+            supported_claims=1,
+            total_claims=1,
+        )
+    )
+
+    tool_llm = _ToolCallingAdkLlm(model="stub-tool-primary")
+    stub_vision = _StubAdkLlm(model="stub-vision")
+    orchestrator = build_adk_orchestrator(
+        groq=groq,
+        search=search,
+        live_eval=live_eval,
+        settings=test_settings,
+        primary_llm=tool_llm,
+        vision_llm=stub_vision,
+    )
+    runtime = AdkChatRuntime(orchestrator)
+
+    answer, out_citations, trace, emitted = await runtime.run_turn(
+        conversation_id=conv_id,
+        user_message="What is the regular plan expense ratio?",
+        history=[],
+        images=[],
+        has_documents=True,
+    )
+
+    assert answer == "Expense ratio is 1.45% [2]."
+    assert search.search.await_count == 2
+    assert len(tool_llm.seen_requests) == 2
+    assert "search_knowledge_base" in tool_llm.seen_requests[0].tools_dict
+    assert [c.index for c in out_citations] == [1, 2]
+    assert out_citations[1].chunk_id == chunk2_id
+    assert len(trace.retrieved_chunks) == 2
+    assert trace.token_usage["total_tokens"] == 225
+    assert trace.stage_timings_ms["retrieval_ms"] == 7.0
+    assert "agentic_search_ms" in trace.stage_timings_ms
+
+    # Round 2 LlmRequest must retain both FunctionCall and FunctionResponse alongside updated context
+    round2_parts = [p for content in tool_llm.seen_requests[1].contents for p in (content.parts or [])]
+    assert any(p.function_call and p.function_call.name == "search_knowledge_base" for p in round2_parts)
+    assert any(
+        p.function_response
+        and p.function_response.name == "search_knowledge_base"
+        and p.function_response.response["new_chunks_added"] == 1
+        for p in round2_parts
+    )
+    assert len([e for e in emitted if e.event == "retrieval"]) == 2
+    assert len([e for e in emitted if e.event == "citations"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_adk_function_tool_gates_without_docs_and_enforces_budget(test_settings) -> None:
+    groq = MagicMock()
+    groq.check_prompt_guard = AsyncMock(return_value=(0.01, False))
+    groq.route_and_rewrite = AsyncMock(
+        return_value=RouteDecision(
+            intent="direct_chat",
+            rewritten_query="2 + 2",
+            rationale="Direct question.",
+        )
+    )
+    search = MagicMock()
+    search.search = AsyncMock()
+    live_eval = MagicMock()
+    live_eval.score_faithfulness = AsyncMock(return_value=None)
+
+    primary_llm = _StubAdkLlm(model="stub-primary", chunks=["4"])
+    stub_vision = _StubAdkLlm(model="stub-vision")
+    orchestrator = build_adk_orchestrator(
+        groq=groq,
+        search=search,
+        live_eval=live_eval,
+        settings=test_settings,
+        primary_llm=primary_llm,
+        vision_llm=stub_vision,
+    )
+    runtime = AdkChatRuntime(orchestrator)
+
+    answer, _, _, _ = await runtime.run_turn(
+        conversation_id=uuid4(),
+        user_message="What is 2 + 2?",
+        history=[],
+        images=[],
+        has_documents=False,
+    )
+
+    assert answer == "4"
+    assert primary_llm.seen_requests[0].tools_dict == {}
+    assert primary_llm.seen_requests[0].config.tools is None
+    search.search.assert_not_awaited()
+
+    # Verify standalone FunctionTool enforces MAX_AGENTIC_SEARCH_CALLS budget directly
+    from app.adk.agents import _is_transient_synthesis_error
+    from app.adk.tools import build_search_knowledge_base_tool
+
+    assert _is_transient_synthesis_error(
+        RuntimeError("litellm.RateLimitError: Rate limit reached for model")
+    )
+
+    budget_search = MagicMock()
+    budget_search.search = AsyncMock(return_value=([], [], {"embedding_ms": 1.0, "retrieval_ms": 1.0}))
+    tool = build_search_knowledge_base_tool(budget_search, max_calls=1)
+    fake_ctx = MagicMock()
+    fake_ctx.state = {
+        "conversation_id": str(uuid4()),
+        "has_documents": True,
+        "retrieved_chunks": [],
+        "citations": [],
+        "stage_timings_ms": {},
+        "search_tool_calls": 1,
+    }
+    res = await tool.run_async(args={"query": "anything", "top_k": 3}, tool_context=fake_ctx)
+    assert res["results"] == []
+    assert "call limit" in res["note"].lower()
+    budget_search.search.assert_not_awaited()

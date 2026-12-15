@@ -31,6 +31,9 @@ STATE_ACTIVE_MODEL = "active_model"
 
 STATE_CHUNKS = "retrieved_chunks"
 STATE_CITATIONS = "citations"
+STATE_PASS1_CHUNK_COUNT = "pass1_chunk_count"
+STATE_SEARCH_TOOL_CALLS = "search_tool_calls"
+STATE_SEARCH_TOOL_QUERIES = "search_tool_queries"
 
 STATE_ASSISTANT_RESPONSE = "assistant_response"
 STATE_TTFT_MS = "ttft_ms"
@@ -66,6 +69,9 @@ def build_initial_session_state(
         STATE_STARTED_AT: time.perf_counter(),
         STATE_CHUNKS: [],
         STATE_CITATIONS: [],
+        STATE_PASS1_CHUNK_COUNT: 0,
+        STATE_SEARCH_TOOL_CALLS: 0,
+        STATE_SEARCH_TOOL_QUERIES: [],
         STATE_TIMINGS: {},
         STATE_TOKEN_USAGE: {},
         STATE_GUARDRAIL_FLAGGED: False,
