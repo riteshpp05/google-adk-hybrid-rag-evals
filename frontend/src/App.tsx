@@ -1,6 +1,7 @@
 import { Activity, PanelLeft, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { getHealth } from "./api/client";
+import { CairnMark } from "./components/CairnMark";
 import { ChatArea } from "./components/ChatArea";
 import { CitationModal } from "./components/CitationModal";
 import { EvalInspectorDrawer } from "./components/EvalInspectorDrawer";
@@ -123,6 +124,7 @@ export function App() {
             >
               <PanelLeft className="h-4 w-4" strokeWidth={1.6} />
             </button>
+            {!isSidebarOpen && <CairnMark className="h-4 w-4 shrink-0 text-zinc-900" />}
             <span className="truncate text-[13px] font-medium text-zinc-700">
               {activeTitle}
             </span>
