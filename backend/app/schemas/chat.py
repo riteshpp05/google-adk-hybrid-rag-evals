@@ -98,6 +98,7 @@ class EvalTracePayload(BaseModel):
     total_latency_ms: float | None = Field(default=None, ge=0.0)
     stage_timings_ms: dict[str, float] = Field(default_factory=dict)
     retrieved_chunks: list[RetrievedChunkTelemetry] = Field(default_factory=list)
+    search_tool_queries: list[str] = Field(default_factory=list)
     faithfulness_score: float | None = Field(default=None, ge=0.0, le=1.0)
     faithfulness_reason: str | None = None
     token_usage: dict[str, int] = Field(default_factory=dict)

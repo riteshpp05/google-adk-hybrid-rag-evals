@@ -30,6 +30,7 @@ class EvalCaseResult(BaseModel):
     context_precision_score: float | None = None
     guardrail_flagged: bool = False
     guardrail_score: float | None = None
+    search_tool_queries: list[str] = Field(default_factory=list)
     passed: bool
     notes: str = ""
 

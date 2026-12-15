@@ -20,6 +20,17 @@ class PersistenceService:
     def __init__(self, db: DatabasePool) -> None:
         self._db = db
 
+    async def ensure_schema(self) -> None:
+        """Apply idempotent additive migrations on pre-existing database volumes."""
+        async with self._db.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                ALTER TABLE message_eval_traces
+                ADD COLUMN IF NOT EXISTS search_tool_queries JSONB NOT NULL DEFAULT '[]'::jsonb
+                """
+            )
+            await conn.commit()
+
     async def create_conversation(self, title: str = "New Conversation") -> ConversationSummary:
         async with self._db.connection() as conn, conn.cursor() as cur:
             await cur.execute(
@@ -105,6 +116,7 @@ class PersistenceService:
                         t.total_latency_ms,
                         t.stage_timings_ms,
                         t.retrieved_chunks,
+                        t.search_tool_queries,
                         t.faithfulness_score,
                         t.faithfulness_reason,
                         t.token_usage
@@ -133,6 +145,7 @@ class PersistenceService:
                     total_latency_ms=row["total_latency_ms"],
                     stage_timings_ms=row["stage_timings_ms"] or {},
                     retrieved_chunks=row["retrieved_chunks"] or [],
+                    search_tool_queries=row["search_tool_queries"] or [],
                     faithfulness_score=row["faithfulness_score"],
                     faithfulness_reason=row["faithfulness_reason"],
                     token_usage=row["token_usage"] or {},
@@ -222,13 +235,13 @@ class PersistenceService:
                         message_id, request_id, active_model, router_model,
                         routed_intent, rewritten_query, guardrail_score, guardrail_flagged,
                         ttft_ms, total_latency_ms, stage_timings_ms, retrieved_chunks,
-                        faithfulness_score, faithfulness_reason, token_usage
+                        search_tool_queries, faithfulness_score, faithfulness_reason, token_usage
                     )
                     VALUES (
                         %s, %s, %s, %s,
                         %s, %s, %s, %s,
                         %s, %s, %s::jsonb, %s::jsonb,
-                        %s, %s, %s::jsonb
+                        %s::jsonb, %s, %s, %s::jsonb
                     )
                     """,
                 (
@@ -244,6 +257,7 @@ class PersistenceService:
                     trace.total_latency_ms,
                     json.dumps(trace.stage_timings_ms),
                     json.dumps(chunks_json, default=str),
+                    json.dumps(trace.search_tool_queries),
                     trace.faithfulness_score,
                     trace.faithfulness_reason,
                     json.dumps(trace.token_usage),

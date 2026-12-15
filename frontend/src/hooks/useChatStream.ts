@@ -82,6 +82,7 @@ export function useChatStream(
         total_latency_ms: null,
         stage_timings_ms: {},
         retrieved_chunks: [],
+        search_tool_queries: [],
         faithfulness_score: null,
         faithfulness_reason: null,
         token_usage: {},
@@ -175,6 +176,8 @@ export function useChatStream(
                 eval_trace: {
                   ...(m.eval_trace ?? initialTrace),
                   retrieved_chunks: data.chunks,
+                  search_tool_queries:
+                    data.search_tool_queries ?? m.eval_trace?.search_tool_queries ?? [],
                   stage_timings_ms: {
                     ...(m.eval_trace?.stage_timings_ms ?? {}),
                     retrieval_ms: data.latency_ms,
@@ -212,6 +215,8 @@ export function useChatStream(
                   faithfulness_reason: data.faithfulness_reason,
                   stage_timings_ms: data.stage_timings_ms,
                   token_usage: data.token_usage,
+                  search_tool_queries:
+                    data.search_tool_queries ?? m.eval_trace?.search_tool_queries ?? [],
                 },
               }));
             },

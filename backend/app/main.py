@@ -61,6 +61,7 @@ async def lifespan(app: FastAPI):
         db=db, embeddings=embeddings, groq=groq, gemini=gemini, settings=settings
     )
     persistence = PersistenceService(db=db)
+    await persistence.ensure_schema()
     live_eval = LiveEvalService(groq=groq, settings=settings, gemini=gemini)
 
     try:

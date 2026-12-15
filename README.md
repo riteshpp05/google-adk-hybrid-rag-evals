@@ -16,15 +16,14 @@ Cairn splits each turn into explicit **Google ADK** pipeline agents that stream 
 
 ```mermaid
 flowchart LR
-    U["User Turn (Text / PDF / Image / Voice)"] --> G["GuardrailAgent (Prompt Guard 2)"]
+    U["User Turn (Text / PDF / Image / Voice)"] --> P["ParallelAgent Pre-Flight: GuardrailAgent || VisionAnalysisAgent"]
+    P --> G["PreFlightBarrierAgent"]
     G -->|flagged >= 0.5| B["BlockedResponseAgent"]
-    G -->|safe| V["VisionAnalysisAgent (Qwen Vision or Gemini Vision + OCR Guard)"]
-    V -->|OCR flagged| B
-    V -->|safe| R["RouterAgent (gpt-oss-20b or gemini-3.5-flash-lite)"]
+    G -->|safe| R["RouterAgent (gpt-oss-20b or gemini-3.5-flash-lite)"]
     R -->|rag_qa / vision_qa| H["HybridRetrievalAgent (bge-m3 + pgvector HNSW & GIN tsvector RRF, k=60)"]
     R -->|direct_chat| S
     H --> S["LlmAgent Synthesis (+ search_knowledge_base FunctionTool & Failover)"]
-    S --> E["LiveEvalAgent (Claim Judge & Deterministic Citation Range Check)"]
+    S --> E["LiveEvalAgent (Claim Judge & Citation Check)"]
 ```
 
 ---
@@ -80,7 +79,7 @@ Streaming SSE event sequence (`POST /api/v1/chat/stream`):
 ├── .github/workflows/ci.yml      # CI: backend lint+unit, pgvector integration, offline evals, Vite build
 ├── backend/
 │   ├── app/
-│   │   ├── adk/                  # Google ADK agents, search FunctionTool, streaming runner, state keys
+│   │   ├── adk/                  # ADK SequentialAgent/ParallelAgent, FunctionTool, App/Plugins, CLI agent.py
 │   │   ├── api/                  # FastAPI routes (chat, documents, audio, health) & bounded upload helpers
 │   │   ├── core/                 # Pydantic Settings, DatabasePool, structured JSON logging, AppError handlers
 │   │   ├── schemas/              # Request/response & SSE frame contracts

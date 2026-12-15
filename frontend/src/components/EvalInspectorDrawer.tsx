@@ -8,6 +8,7 @@ const STAGE_META: Record<string, { label: string; color: string }> = {
   router_ms: { label: "Router", color: "bg-indigo-500" },
   embedding_ms: { label: "Embed", color: "bg-teal-500" },
   retrieval_ms: { label: "Search", color: "bg-emerald-500" },
+  agentic_search_ms: { label: "Tool Hop", color: "bg-cyan-500" },
   generation_ms: { label: "Generate", color: "bg-zinc-900" },
   live_eval_ms: { label: "Verify", color: "bg-amber-500" },
 };
@@ -149,6 +150,26 @@ export function EvalInspectorDrawer({
                     Rewritten Query
                   </div>
                   <div className="mt-0.5 text-[11px] text-zinc-700">{trace.rewritten_query}</div>
+                </div>
+              )}
+              {(trace.search_tool_queries?.length ?? 0) > 0 && (
+                <div
+                  data-testid="inspector-tool-queries"
+                  className="mt-2 rounded-lg border border-zinc-200/80 bg-white p-2"
+                >
+                  <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                    Agentic Tool Hops ({trace.search_tool_queries?.length ?? 0})
+                  </div>
+                  <div className="mt-1 flex flex-col gap-1">
+                    {trace.search_tool_queries?.map((query, idx) => (
+                      <div
+                        key={`${idx}-${query}`}
+                        className="rounded border border-zinc-100 bg-[#FAFAFA] px-2 py-1 font-mono text-[11px] text-zinc-700"
+                      >
+                        {idx + 1}. {query}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

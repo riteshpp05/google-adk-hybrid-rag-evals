@@ -21,6 +21,13 @@ STATE_STARTED_AT = "started_at_perf"
 
 STATE_GUARDRAIL_SCORE = "guardrail_score"
 STATE_GUARDRAIL_FLAGGED = "guardrail_flagged"
+STATE_TEXT_GUARDRAIL_SCORE = "text_guardrail_score"
+STATE_TEXT_GUARDRAIL_FLAGGED = "text_guardrail_flagged"
+STATE_GUARDRAIL_LATENCY_MS = "guardrail_latency_ms"
+STATE_VISION_GUARDRAIL_SCORE = "vision_guardrail_score"
+STATE_VISION_GUARDRAIL_FLAGGED = "vision_guardrail_flagged"
+STATE_VISION_LATENCY_MS = "vision_latency_ms"
+STATE_TURN_TERMINATED = "turn_terminated"
 STATE_VISUAL_CONTEXT = "visual_context"
 
 STATE_ROUTER_MODEL = "router_model"
@@ -75,6 +82,9 @@ def build_initial_session_state(
         STATE_TIMINGS: {},
         STATE_TOKEN_USAGE: {},
         STATE_GUARDRAIL_FLAGGED: False,
+        STATE_TEXT_GUARDRAIL_FLAGGED: False,
+        STATE_VISION_GUARDRAIL_FLAGGED: False,
+        STATE_TURN_TERMINATED: False,
     }
 
 
@@ -105,6 +115,7 @@ def to_eval_trace_payload(state: Any) -> EvalTracePayload:
         total_latency_ms=state.get(STATE_TOTAL_LATENCY_MS),
         stage_timings_ms=dict(state.get(STATE_TIMINGS) or {}),
         retrieved_chunks=extract_chunks(state),
+        search_tool_queries=list(state.get(STATE_SEARCH_TOOL_QUERIES) or []),
         faithfulness_score=state.get(STATE_FAITHFULNESS_SCORE),
         faithfulness_reason=state.get(STATE_FAITHFULNESS_REASON),
         token_usage=dict(state.get(STATE_TOKEN_USAGE) or {}),

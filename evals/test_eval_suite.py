@@ -60,9 +60,11 @@ def test_report_generation_and_ci_gating(tmp_path: Path) -> None:
             active_model="openai/gpt-oss-120b",
             routed_intent="rag_qa",
             ttft_ms=240.0,
+            guardrail_flagged=False,
             faithfulness_score=0.95,
             answer_relevancy_score=0.90,
             context_precision_score=0.88,
+            search_tool_queries=["RRF constant k hybrid search"],
             passed=True,
         ),
         EvalCaseResult(

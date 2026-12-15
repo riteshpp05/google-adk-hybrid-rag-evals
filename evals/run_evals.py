@@ -112,6 +112,9 @@ async def _stream_chat_turn(
             trace.get("guardrail_flagged", guardrail_payload.get("flagged", False))
         ),
         "guardrail_score": trace.get("guardrail_score", guardrail_payload.get("score")),
+        "search_tool_queries": list(
+            trace.get("search_tool_queries") or eval_payload.get("search_tool_queries") or []
+        ),
     }
 
 
@@ -246,6 +249,7 @@ async def run_evaluation_suite(
                         context_precision_score=prec_score,
                         guardrail_flagged=turn["guardrail_flagged"],
                         guardrail_score=turn["guardrail_score"],
+                        search_tool_queries=turn["search_tool_queries"],
                         passed=passed,
                         notes=notes,
                     )

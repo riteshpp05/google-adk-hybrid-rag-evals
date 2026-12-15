@@ -160,6 +160,7 @@ CREATE TABLE IF NOT EXISTS message_eval_traces (
     total_latency_ms   DOUBLE PRECISION CHECK (total_latency_ms IS NULL OR total_latency_ms >= 0.0),
     stage_timings_ms   JSONB NOT NULL DEFAULT '{}'::jsonb,
     retrieved_chunks   JSONB NOT NULL DEFAULT '[]'::jsonb,
+    search_tool_queries JSONB NOT NULL DEFAULT '[]'::jsonb,
     faithfulness_score DOUBLE PRECISION CHECK (
                            faithfulness_score IS NULL
                            OR (faithfulness_score >= 0.0 AND faithfulness_score <= 1.0)

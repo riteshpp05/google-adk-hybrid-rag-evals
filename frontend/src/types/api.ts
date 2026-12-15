@@ -57,6 +57,7 @@ export interface EvalTracePayload {
   total_latency_ms: number | null;
   stage_timings_ms: Record<string, number>;
   retrieved_chunks: RetrievedChunkTelemetry[];
+  search_tool_queries?: string[];
   faithfulness_score: number | null;
   faithfulness_reason: string | null;
   token_usage: Record<string, number>;
@@ -141,7 +142,11 @@ export type SSEEventHandler = {
     rewritten_query: string | null;
     latency_ms: number;
   }) => void;
-  onRetrieval?: (data: { chunks: RetrievedChunkTelemetry[]; latency_ms: number }) => void;
+  onRetrieval?: (data: {
+    chunks: RetrievedChunkTelemetry[];
+    latency_ms: number;
+    search_tool_queries?: string[];
+  }) => void;
   onCitations?: (data: { citations: CitationItem[] }) => void;
   onToken?: (data: { delta: string }) => void;
   onEval?: (data: {
@@ -152,6 +157,7 @@ export type SSEEventHandler = {
     faithfulness_reason: string | null;
     stage_timings_ms: Record<string, number>;
     token_usage: Record<string, number>;
+    search_tool_queries?: string[];
   }) => void;
   onDone?: (data: {
     conversation_id: string;

@@ -3,11 +3,13 @@ from contextlib import suppress
 from uuid import UUID, uuid4
 
 from google.adk.agents.run_config import RunConfig, StreamingMode
+from google.adk.apps import App
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
 from app.adk.agents import MultimodalRagOrchestrator
+from app.adk.plugins import build_adk_plugins
 from app.adk.state import (
     STATE_ASSISTANT_RESPONSE,
     build_initial_session_state,
@@ -25,16 +27,25 @@ _APP_NAME = "cairn"
 
 
 class AdkChatRuntime:
-    """Manages Google ADK Runner execution, SSE event streaming, and session lifecycle."""
+    """Manages Google ADK App, Plugins, Runner execution, SSE event streaming, and session lifecycle."""
 
     def __init__(self, orchestrator: MultimodalRagOrchestrator) -> None:
         self._orchestrator = orchestrator
         self._session_service = InMemorySessionService()
+        self._app = App(
+            name=_APP_NAME,
+            root_agent=orchestrator,
+            plugins=build_adk_plugins(),
+        )
         self._runner = Runner(
-            app_name=_APP_NAME,
-            agent=orchestrator,
+            app=self._app,
             session_service=self._session_service,
         )
+
+    @property
+    def app(self) -> App:
+        """Expose configured ADK App (root_agent + plugins) for inspection and tests."""
+        return self._app
 
     async def stream_turn(
         self,

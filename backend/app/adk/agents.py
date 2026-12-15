@@ -6,7 +6,7 @@ from collections.abc import AsyncGenerator
 from typing import Any
 from uuid import UUID
 
-from google.adk.agents import BaseAgent, LlmAgent
+from google.adk.agents import BaseAgent, LlmAgent, ParallelAgent, SequentialAgent
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.events import Event, EventActions
@@ -28,6 +28,7 @@ from app.adk.state import (
     STATE_FAITHFULNESS_REASON,
     STATE_FAITHFULNESS_SCORE,
     STATE_GUARDRAIL_FLAGGED,
+    STATE_GUARDRAIL_LATENCY_MS,
     STATE_GUARDRAIL_SCORE,
     STATE_HAS_DOCUMENTS,
     STATE_HISTORY,
@@ -39,13 +40,20 @@ from app.adk.state import (
     STATE_ROUTED_INTENT,
     STATE_ROUTER_MODEL,
     STATE_SEARCH_TOOL_CALLS,
+    STATE_SEARCH_TOOL_QUERIES,
     STATE_STARTED_AT,
+    STATE_TEXT_GUARDRAIL_FLAGGED,
+    STATE_TEXT_GUARDRAIL_SCORE,
     STATE_TIMINGS,
     STATE_TOKEN_USAGE,
     STATE_TOP_K,
     STATE_TOTAL_LATENCY_MS,
     STATE_TTFT_MS,
+    STATE_TURN_TERMINATED,
     STATE_USER_MESSAGE,
+    STATE_VISION_GUARDRAIL_FLAGGED,
+    STATE_VISION_GUARDRAIL_SCORE,
+    STATE_VISION_LATENCY_MS,
     STATE_VISUAL_CONTEXT,
     extract_chunks,
 )
@@ -128,6 +136,8 @@ class GuardrailAgent(BaseAgent):
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         state = ctx.session.state
+        if state.get(STATE_TURN_TERMINATED):
+            return
         started = time.perf_counter()
         yield _adk_sse_event(
             ctx,
@@ -164,7 +174,9 @@ class GuardrailAgent(BaseAgent):
             state_delta={
                 STATE_GUARDRAIL_SCORE: score,
                 STATE_GUARDRAIL_FLAGGED: flagged,
-                STATE_TIMINGS: _merged_timings(state, {"guardrail_ms": latency_ms}),
+                STATE_TEXT_GUARDRAIL_SCORE: score,
+                STATE_TEXT_GUARDRAIL_FLAGGED: flagged,
+                STATE_GUARDRAIL_LATENCY_MS: latency_ms,
             },
         )
 
@@ -282,15 +294,16 @@ class VisionAnalysisAgent(BaseAgent):
             visual_context = await self._groq.analyze_images(state[STATE_USER_MESSAGE], images)
         latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
-        # Screen OCR/visual text for indirect prompt injection hidden in uploaded images
-        guard_delta: dict[str, Any] = {}
+        # Screen OCR/visual text for indirect prompt injection using disjoint state keys
+        guard_delta: dict[str, Any] = {
+            STATE_VISION_GUARDRAIL_SCORE: 0.0,
+            STATE_VISION_GUARDRAIL_FLAGGED: False,
+        }
         if visual_context.strip():
             try:
                 v_score, v_flagged = await self._groq.check_prompt_guard(visual_context)
-                prev_score = float(state.get(STATE_GUARDRAIL_SCORE) or 0.0)
-                guard_delta[STATE_GUARDRAIL_SCORE] = max(prev_score, v_score)
-                if v_flagged:
-                    guard_delta[STATE_GUARDRAIL_FLAGGED] = True
+                guard_delta[STATE_VISION_GUARDRAIL_SCORE] = v_score
+                guard_delta[STATE_VISION_GUARDRAIL_FLAGGED] = v_flagged
             except ConfigurationError:
                 pass
 
@@ -300,11 +313,80 @@ class VisionAnalysisAgent(BaseAgent):
             actions=EventActions(
                 state_delta={
                     STATE_VISUAL_CONTEXT: visual_context,
-                    STATE_TIMINGS: _merged_timings(state, {"vision_ms": latency_ms}),
+                    STATE_VISION_LATENCY_MS: latency_ms,
                     **guard_delta,
                 }
             ),
         )
+
+
+class PreFlightBarrierAgent(BaseAgent):
+    """ADK barrier reconciling parallel guardrail + vision checks and short-circuiting if flagged."""
+
+    _blocked_agent: BlockedResponseAgent = PrivateAttr()
+    _settings: Settings = PrivateAttr()
+
+    def __init__(self, *, blocked_agent: BlockedResponseAgent, settings: Settings) -> None:
+        super().__init__(
+            name="preflight_barrier_agent",
+            description="Merges concurrent pre-flight telemetry and enforces security blocking.",
+            sub_agents=[blocked_agent],
+        )
+        self._blocked_agent = blocked_agent
+        self._settings = settings
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        state = ctx.session.state
+        text_score = float(state.get(STATE_TEXT_GUARDRAIL_SCORE) or 0.0)
+        vision_score = float(state.get(STATE_VISION_GUARDRAIL_SCORE) or 0.0)
+        text_flagged = bool(state.get(STATE_TEXT_GUARDRAIL_FLAGGED, False))
+        vision_flagged = bool(state.get(STATE_VISION_GUARDRAIL_FLAGGED, False))
+
+        final_score = max(text_score, vision_score)
+        final_flagged = text_flagged or vision_flagged
+
+        timing_updates: dict[str, float] = {}
+        if state.get(STATE_GUARDRAIL_LATENCY_MS) is not None:
+            timing_updates["guardrail_ms"] = float(state[STATE_GUARDRAIL_LATENCY_MS])
+        if state.get(STATE_VISION_LATENCY_MS) is not None:
+            timing_updates["vision_ms"] = float(state[STATE_VISION_LATENCY_MS])
+
+        delta = {
+            STATE_GUARDRAIL_SCORE: final_score,
+            STATE_GUARDRAIL_FLAGGED: final_flagged,
+            STATE_TIMINGS: _merged_timings(state, timing_updates),
+        }
+
+        if vision_flagged and not text_flagged:
+            yield _adk_sse_event(
+                ctx,
+                self.name,
+                SSEEvent(
+                    event="guardrail",
+                    data={
+                        "score": final_score,
+                        "flagged": True,
+                        "model": self._settings.groq_guardrail_model,
+                        "latency_ms": float(state.get(STATE_GUARDRAIL_LATENCY_MS) or 0.0),
+                    },
+                ),
+                state_delta=delta,
+            )
+        else:
+            yield Event(
+                invocation_id=ctx.invocation_id,
+                author=self.name,
+                actions=EventActions(state_delta=delta),
+            )
+
+        if final_flagged:
+            async for evt in self._blocked_agent.run_async(ctx):
+                yield evt
+            yield Event(
+                invocation_id=ctx.invocation_id,
+                author=self.name,
+                actions=EventActions(state_delta={STATE_TURN_TERMINATED: True}),
+            )
 
 
 class RouterAgent(BaseAgent):
@@ -331,6 +413,8 @@ class RouterAgent(BaseAgent):
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         state = ctx.session.state
+        if state.get(STATE_TURN_TERMINATED):
+            return
         started = time.perf_counter()
         yield _adk_sse_event(
             ctx,
@@ -415,6 +499,11 @@ class HybridRetrievalAgent(BaseAgent):
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         state = ctx.session.state
+        if state.get(STATE_TURN_TERMINATED):
+            return
+        intent = state.get(STATE_ROUTED_INTENT)
+        if not (state.get(STATE_HAS_DOCUMENTS) and intent in {"rag_qa", "vision_qa"}):
+            return
         yield _adk_sse_event(
             ctx,
             self.name,
@@ -472,6 +561,8 @@ class LiveEvalAgent(BaseAgent):
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         state = ctx.session.state
+        if state.get(STATE_TURN_TERMINATED):
+            return
         started = time.perf_counter()
         chunks = extract_chunks(state)
 
@@ -507,6 +598,7 @@ class LiveEvalAgent(BaseAgent):
                     "faithfulness_reason": reason,
                     "stage_timings_ms": timings,
                     "token_usage": state.get(STATE_TOKEN_USAGE) or {},
+                    "search_tool_queries": state.get(STATE_SEARCH_TOOL_QUERIES) or [],
                 },
             ),
             state_delta={
@@ -638,99 +730,49 @@ def _prepare_synthesis_request(
     return None
 
 
-class MultimodalRagOrchestrator(BaseAgent):
-    """Root Google ADK agent coordinating guardrail, multimodal vision, routing, hybrid RAG, synthesis, and live eval."""
+class SynthesisCoordinatorAgent(BaseAgent):
+    """ADK synthesis coordinator routing between Groq/Gemini LlmAgents with failover and SSE streaming."""
 
     _settings: Settings = PrivateAttr()
-    _guardrail_agent: GuardrailAgent = PrivateAttr()
-    _blocked_agent: BlockedResponseAgent = PrivateAttr()
-    _vision_agent: VisionAnalysisAgent = PrivateAttr()
-    _router_agent: RouterAgent = PrivateAttr()
-    _retrieval_agent: HybridRetrievalAgent = PrivateAttr()
     _text_llm_agent: LlmAgent = PrivateAttr()
     _vision_llm_agent: LlmAgent = PrivateAttr()
     _gemini_text_llm_agent: LlmAgent | None = PrivateAttr()
     _gemini_vision_llm_agent: LlmAgent | None = PrivateAttr()
     _gemini_fallback_llm_agent: LlmAgent | None = PrivateAttr()
-    _live_eval_agent: LiveEvalAgent = PrivateAttr()
 
     def __init__(
         self,
         *,
-        guardrail_agent: GuardrailAgent,
-        blocked_agent: BlockedResponseAgent,
-        vision_agent: VisionAnalysisAgent,
-        router_agent: RouterAgent,
-        retrieval_agent: HybridRetrievalAgent,
         text_llm_agent: LlmAgent,
         vision_llm_agent: LlmAgent,
-        live_eval_agent: LiveEvalAgent,
         settings: Settings,
         gemini_text_llm_agent: LlmAgent | None = None,
         gemini_vision_llm_agent: LlmAgent | None = None,
         gemini_fallback_llm_agent: LlmAgent | None = None,
     ) -> None:
         sub_agents: list[BaseAgent] = [
-            guardrail_agent,
-            blocked_agent,
-            vision_agent,
-            router_agent,
-            retrieval_agent,
             text_llm_agent,
             vision_llm_agent,
             *([gemini_text_llm_agent] if gemini_text_llm_agent is not None else []),
             *([gemini_vision_llm_agent] if gemini_vision_llm_agent is not None else []),
             *([gemini_fallback_llm_agent] if gemini_fallback_llm_agent is not None else []),
-            live_eval_agent,
         ]
         super().__init__(
-            name="multimodal_rag_orchestrator",
-            description="Google ADK orchestration pipeline for Cairn.",
+            name="synthesis_coordinator_agent",
+            description="Executes citation-grounded streaming LlmAgent synthesis with multi-provider failover.",
             sub_agents=sub_agents,
         )
         self._settings = settings
-        self._guardrail_agent = guardrail_agent
-        self._blocked_agent = blocked_agent
-        self._vision_agent = vision_agent
-        self._router_agent = router_agent
-        self._retrieval_agent = retrieval_agent
         self._text_llm_agent = text_llm_agent
         self._vision_llm_agent = vision_llm_agent
         self._gemini_text_llm_agent = gemini_text_llm_agent
         self._gemini_vision_llm_agent = gemini_vision_llm_agent
         self._gemini_fallback_llm_agent = gemini_fallback_llm_agent
-        self._live_eval_agent = live_eval_agent
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
-        # 1. Prompt Guard 2 Screening
-        async for evt in self._guardrail_agent.run_async(ctx):
-            yield evt
-
-        if ctx.session.state.get(STATE_GUARDRAIL_FLAGGED):
-            async for evt in self._blocked_agent.run_async(ctx):
-                yield evt
+        if ctx.session.state.get(STATE_TURN_TERMINATED):
             return
 
-        # 2. Optional Vision OCR / Analysis (+ indirect injection check)
-        if ctx.session.state.get(STATE_IMAGES):
-            async for evt in self._vision_agent.run_async(ctx):
-                yield evt
-            if ctx.session.state.get(STATE_GUARDRAIL_FLAGGED):
-                async for evt in self._blocked_agent.run_async(ctx):
-                    yield evt
-                return
-
-        # 3. Fast Intent Router & Query Rewriter
-        async for evt in self._router_agent.run_async(ctx):
-            yield evt
-
-        # 4. Conditional Hybrid Search (pgvector + tsvector RRF)
-        intent = ctx.session.state.get(STATE_ROUTED_INTENT)
-        if ctx.session.state.get(STATE_HAS_DOCUMENTS) and intent in {"rag_qa", "vision_qa"}:
-            async for evt in self._retrieval_agent.run_async(ctx):
-                yield evt
-
-        # 5. ADK LlmAgent Streaming Synthesis (Groq via LiteLlm or native Gemini)
         has_images = bool(ctx.session.state.get(STATE_IMAGES))
         provider = str(
             ctx.session.state.get(STATE_LLM_PROVIDER) or self._settings.default_llm_provider
@@ -920,6 +962,10 @@ class MultimodalRagOrchestrator(BaseAgent):
                                 data={
                                     "chunks": updated_chunks,
                                     "latency_ms": updated_timings.get("retrieval_ms", 0.0),
+                                    "search_tool_queries": ctx.session.state.get(
+                                        STATE_SEARCH_TOOL_QUERIES
+                                    )
+                                    or [],
                                 },
                             ),
                         )
@@ -1009,9 +1055,55 @@ class MultimodalRagOrchestrator(BaseAgent):
             ),
         )
 
-        # 6. Post-Generation Live Faithfulness Evaluation
-        async for evt in self._live_eval_agent.run_async(ctx):
-            yield evt
+
+class MultimodalRagOrchestrator(SequentialAgent):
+    """Root Google ADK SequentialAgent composing ParallelAgent pre-flight, routing, hybrid RAG, synthesis, and evals."""
+
+    def __init__(
+        self,
+        *,
+        guardrail_agent: GuardrailAgent,
+        blocked_agent: BlockedResponseAgent,
+        vision_agent: VisionAnalysisAgent,
+        router_agent: RouterAgent,
+        retrieval_agent: HybridRetrievalAgent,
+        text_llm_agent: LlmAgent,
+        vision_llm_agent: LlmAgent,
+        live_eval_agent: LiveEvalAgent,
+        settings: Settings,
+        gemini_text_llm_agent: LlmAgent | None = None,
+        gemini_vision_llm_agent: LlmAgent | None = None,
+        gemini_fallback_llm_agent: LlmAgent | None = None,
+    ) -> None:
+        preflight_parallel = ParallelAgent(
+            name="preflight_parallel_agent",
+            description="Concurrently runs Prompt Guard 2 text screening and Vision OCR analysis.",
+            sub_agents=[guardrail_agent, vision_agent],
+        )
+        preflight_barrier = PreFlightBarrierAgent(
+            blocked_agent=blocked_agent,
+            settings=settings,
+        )
+        synthesis_coordinator = SynthesisCoordinatorAgent(
+            text_llm_agent=text_llm_agent,
+            vision_llm_agent=vision_llm_agent,
+            gemini_text_llm_agent=gemini_text_llm_agent,
+            gemini_vision_llm_agent=gemini_vision_llm_agent,
+            gemini_fallback_llm_agent=gemini_fallback_llm_agent,
+            settings=settings,
+        )
+        super().__init__(
+            name="multimodal_rag_orchestrator",
+            description="Google ADK ParallelAgent + SequentialAgent orchestration pipeline for Cairn.",
+            sub_agents=[
+                preflight_parallel,
+                preflight_barrier,
+                router_agent,
+                retrieval_agent,
+                synthesis_coordinator,
+                live_eval_agent,
+            ],
+        )
 
 
 def _build_litellm_model(model_id: str, settings: Settings) -> LiteLlm:

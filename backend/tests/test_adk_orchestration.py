@@ -732,6 +732,11 @@ async def test_adk_agentic_search_function_tool_merges_second_hop_chunks(test_se
     )
     assert len([e for e in emitted if e.event == "retrieval"]) == 2
     assert len([e for e in emitted if e.event == "citations"]) == 2
+    assert trace.search_tool_queries == ["Bajaj Finserv expense ratio"]
+    retrieval_events = [e for e in emitted if e.event == "retrieval"]
+    assert retrieval_events[-1].data["search_tool_queries"] == ["Bajaj Finserv expense ratio"]
+    eval_events = [e for e in emitted if e.event == "eval"]
+    assert eval_events[-1].data["search_tool_queries"] == ["Bajaj Finserv expense ratio"]
 
 
 @pytest.mark.asyncio
@@ -799,3 +804,87 @@ async def test_adk_function_tool_gates_without_docs_and_enforces_budget(test_set
     assert res["results"] == []
     assert "call limit" in res["note"].lower()
     budget_search.search.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_adk_parallel_preflight_sequential_pipeline_and_app_plugins(test_settings) -> None:
+    import asyncio
+    import time
+
+    from google.adk.agents import ParallelAgent, SequentialAgent
+    from google.adk.apps import App
+    from google.adk.plugins import ReflectAndRetryToolPlugin
+
+    from app.adk.plugins import CairnTelemetryPlugin
+
+    async def slow_guardrail(text: str):
+        if text == "Chart peaks at 120ms.":
+            return 0.02, False
+        await asyncio.sleep(0.06)
+        return 0.01, False
+
+    async def slow_vision(prompt: str, images: list[ImageAttachmentIn]):
+        del prompt, images
+        await asyncio.sleep(0.06)
+        return "Chart peaks at 120ms."
+
+    groq = MagicMock()
+    groq.check_prompt_guard = AsyncMock(side_effect=slow_guardrail)
+    groq.analyze_images = AsyncMock(side_effect=slow_vision)
+    groq.route_and_rewrite = AsyncMock(
+        return_value=RouteDecision(
+            intent="vision_qa",
+            rewritten_query="chart peak",
+            rationale="Image attached.",
+        )
+    )
+
+    search = MagicMock()
+    search.search = AsyncMock()
+    live_eval = MagicMock()
+    live_eval.score_faithfulness = AsyncMock(
+        return_value=FaithfulnessResult(score=1.0, reason="Verified.", supported_claims=1, total_claims=1)
+    )
+
+    primary_llm = _StubAdkLlm(model="stub-primary")
+    vision_llm = _StubAdkLlm(model="stub-vision", chunks=["Peak is 120ms."])
+    orchestrator = build_adk_orchestrator(
+        groq=groq,
+        search=search,
+        live_eval=live_eval,
+        settings=test_settings,
+        primary_llm=primary_llm,
+        vision_llm=vision_llm,
+    )
+    runtime = AdkChatRuntime(orchestrator)
+
+    assert isinstance(orchestrator, SequentialAgent)
+    assert isinstance(orchestrator.sub_agents[0], ParallelAgent)
+    assert orchestrator.sub_agents[0].name == "preflight_parallel_agent"
+    assert isinstance(runtime.app, App)
+    assert any(isinstance(p, ReflectAndRetryToolPlugin) for p in runtime.app.plugins)
+    assert any(isinstance(p, CairnTelemetryPlugin) for p in runtime.app.plugins)
+
+    started = time.perf_counter()
+    img = ImageAttachmentIn(filename="p.png", mime_type="image/png", data_base64="iVBORw0KGgo=")
+    answer, _, trace, _ = await runtime.run_turn(
+        conversation_id=uuid4(),
+        user_message="Check this chart.",
+        history=[],
+        images=[img],
+        has_documents=False,
+    )
+    elapsed = time.perf_counter() - started
+
+    assert answer == "Peak is 120ms."
+    assert "guardrail_ms" in trace.stage_timings_ms
+    assert "vision_ms" in trace.stage_timings_ms
+    # Both 60ms tasks executed concurrently in ParallelAgent (significantly faster than 120ms serial)
+    assert elapsed < 0.11
+
+    # Verify CLI entrypoint exposes ADK App & root_agent safely
+    from app.adk.agent import app as cli_app
+    from app.adk.agent import root_agent as cli_root
+
+    assert isinstance(cli_app, App)
+    assert isinstance(cli_root, SequentialAgent)
