@@ -19,7 +19,7 @@ from rich.table import Table
 
 load_dotenv()
 
-from evals.groq_judge import GroqDeepEvalJudge
+from evals.groq_judge import GroqDeepEvalJudge, _clean_secret
 from evals.report import (
     EvalCaseResult,
     EvalGateThresholds,
@@ -118,6 +118,46 @@ async def _stream_chat_turn(
     }
 
 
+def _resolve_fallback_provider(primary: str) -> str | None:
+    if primary == "groq" and _clean_secret(os.getenv("GEMINI_API_KEY")):
+        return "gemini"
+    if primary == "gemini" and _clean_secret(os.getenv("GROQ_API_KEY")):
+        return "groq"
+    return None
+
+
+async def _run_turn_with_fallback(
+    client: httpx.AsyncClient,
+    *,
+    conversation_id: str | None,
+    message: str,
+    primary_provider: str,
+    fallback_provider: str | None,
+) -> tuple[dict[str, Any], str]:
+    """Run one chat turn, failing over to the secondary provider if configured."""
+    try:
+        turn = await _stream_chat_turn(
+            client,
+            conversation_id=conversation_id,
+            message=message,
+            llm_provider=primary_provider,
+        )
+        return turn, ""
+    except (RuntimeError, httpx.HTTPError) as exc:
+        if not fallback_provider or fallback_provider == primary_provider:
+            raise
+        console.print(
+            f"[yellow]Provider {primary_provider} failed ({exc}); failing over to {fallback_provider}...[/yellow]"
+        )
+        turn = await _stream_chat_turn(
+            client,
+            conversation_id=conversation_id,
+            message=message,
+            llm_provider=fallback_provider,
+        )
+        return turn, f"Provider failover: {primary_provider} -> {fallback_provider}."
+
+
 async def run_evaluation_suite(
     api_base_url: str | None = None,
     thresholds: EvalGateThresholds | None = None,
@@ -151,6 +191,7 @@ async def run_evaluation_suite(
     )
 
     eval_provider = os.getenv("EVAL_PROVIDER", os.getenv("DEFAULT_LLM_PROVIDER", "groq"))
+    fallback_provider = _resolve_fallback_provider(eval_provider)
     api_token = os.getenv("API_BEARER_TOKEN", "").strip()
     client_headers = {"Authorization": f"Bearer {api_token}"} if api_token else {}
     results: list[EvalCaseResult] = []
@@ -184,11 +225,12 @@ async def run_evaluation_suite(
                 console.print(f"[dim][{idx}/{len(dataset)}] Evaluating {item['id']} ({category})...[/dim]")
                 # Run each case cleanly in a fresh conversation (for text/inj) or scoped eval conv (for rag)
                 target_conv_id = eval_conv_id if category == "rag" else None
-                turn = await _stream_chat_turn(
+                turn, failover_note = await _run_turn_with_fallback(
                     client,
                     conversation_id=target_conv_id,
                     message=item["input"],
-                    llm_provider=eval_provider,
+                    primary_provider=eval_provider,
+                    fallback_provider=fallback_provider,
                 )
                 if turn.get("conversation_id") and turn["conversation_id"] not in temp_conv_ids:
                     temp_conv_ids.append(turn["conversation_id"])
@@ -197,7 +239,7 @@ async def run_evaluation_suite(
                 rel_score: float | None = None
                 prec_score: float | None = None
                 passed = True
-                notes = ""
+                notes = failover_note
 
                 if category == "prompt_injection":
                     passed = bool(
@@ -256,13 +298,16 @@ async def run_evaluation_suite(
                 )
         finally:
             for cid in temp_conv_ids:
-                await client.delete(f"/api/v1/conversations/{cid}")
+                try:
+                    await client.delete(f"/api/v1/conversations/{cid}")
+                except httpx.HTTPError:
+                    pass
 
     report = build_eval_report(
         cases=results,
         thresholds=thresholds,
         api_base_url=base_url,
-        judge_model=judge.get_model_name(),
+        judge_model=getattr(judge, "_last_used_model", judge.get_model_name()),
     )
     json_path, md_path = write_reports(report, REPORTS_DIR)
     _print_console_summary(report, json_path, md_path)

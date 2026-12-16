@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -74,20 +75,50 @@ class LiveEvalService:
         )
 
         try:
-            if llm_provider == "gemini" and self._gemini is not None:
-                parsed = await self._gemini.complete_json(
-                    model=self._settings.gemini_fast_model,
-                    system_prompt=system_prompt,
-                    user_prompt=user_payload,
-                    max_completion_tokens=1024,
-                )
-            else:
-                parsed = await self._groq.complete_json(
+            async def _score_with(provider_name: str) -> dict:
+                if provider_name == "gemini":
+                    assert self._gemini is not None
+                    return await self._gemini.complete_json(
+                        model=self._settings.gemini_fast_model,
+                        system_prompt=system_prompt,
+                        user_prompt=user_payload,
+                        max_completion_tokens=1024,
+                    )
+                return await self._groq.complete_json(
                     model=self._settings.groq_router_model,
                     system_prompt=system_prompt,
                     user_prompt=user_payload,
                     max_completion_tokens=1024,
                 )
+
+            provider_order: list[str] = []
+            if llm_provider == "gemini" and self._gemini is not None:
+                provider_order.append("gemini")
+                if self._settings.has_groq_key:
+                    provider_order.append("groq")
+            else:
+                provider_order.append("groq")
+                if self._gemini is not None and self._settings.has_gemini_key:
+                    provider_order.append("gemini")
+
+            parsed: dict | None = None
+            last_exc: Exception | None = None
+            for idx, provider_name in enumerate(provider_order):
+                try:
+                    parsed = await asyncio.wait_for(_score_with(provider_name), timeout=20.0)
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if idx + 1 < len(provider_order):
+                        logger.warning(
+                            "Live faithfulness scoring via %s failed (%s); falling back to %s.",
+                            provider_name,
+                            exc,
+                            provider_order[idx + 1],
+                        )
+            if parsed is None:
+                assert last_exc is not None
+                raise last_exc
             total_claims = max(0, int(parsed.get("total_claims", 1)))
             supported_claims = max(0, min(total_claims, int(parsed.get("supported_claims", total_claims))))
             raw_score = parsed.get("score")
@@ -98,10 +129,11 @@ class LiveEvalService:
             else:
                 score = 1.0
 
+            prose_without_fences = re.sub(r"```[\s\S]*?```", "", assistant_response)
             valid_indices = {c.index for c in retrieved_chunks}
             cited_nums = {
                 int(m[0] or m[1])
-                for m in re.findall(r"\[(\d+)\]|【(\d+)(?:†[^】]*)?】", assistant_response)
+                for m in re.findall(r"\[(\d+)\]|【(\d+)(?:†[^】]*)?】", prose_without_fences)
             }
             invalid_refs = sorted(cited_nums - valid_indices) if valid_indices else []
             reason_text = str(

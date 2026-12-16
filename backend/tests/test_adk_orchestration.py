@@ -1,18 +1,28 @@
 from collections.abc import AsyncGenerator
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
+import httpx
 import pytest
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.genai import types
+from groq import RateLimitError
 
 from app.adk.agents import build_adk_orchestrator
 from app.adk.runner import AdkChatRuntime
+from app.core.exceptions import ExternalServiceError
 from app.schemas.chat import CitationItem, ImageAttachmentIn, RetrievedChunkTelemetry
 from app.schemas.eval import FaithfulnessResult
-from app.services.groq_client import RouteDecision
+from app.services.gemini_client import GeminiService
+from app.services.groq_client import (
+    RouteDecision,
+    _is_retryable_groq_error,
+    fallback_route_decision,
+)
+from app.services.live_eval import LiveEvalService
 
 
 class _StubAdkLlm(BaseLlm):
@@ -551,6 +561,20 @@ async def test_live_eval_penalizes_out_of_range_citations(test_settings) -> None
     assert result.score <= 0.75
     assert "[9]" in result.reason
 
+    # Brackets inside fenced mermaid/chart blocks must not trigger out-of-range penalties
+    fenced_result = await svc.score_faithfulness(
+        user_query="Draw retention in graph format.",
+        assistant_response=(
+            "Retention is 90 days [1].\n\n"
+            "```chart\n{\"type\":\"bar\",\"title\":\"Retention\",\"data\":[{\"label\":\"Logs\",\"value\":90}]}\n```\n"
+            "```mermaid\nflowchart TD\nA[\"Logs [99]\"] --> B[\"90d\"]\n```"
+        ),
+        retrieved_chunks=[chunk],
+    )
+    assert fenced_result is not None
+    assert fenced_result.score == 1.0
+    assert "Out-of-range citation" not in fenced_result.reason
+
 
 class _ToolCallingAdkLlm(BaseLlm):
     """Test BaseLlm emitting one FunctionCall round before streaming the grounded answer."""
@@ -888,3 +912,176 @@ async def test_adk_parallel_preflight_sequential_pipeline_and_app_plugins(test_s
 
     assert isinstance(cli_app, App)
     assert isinstance(cli_root, SequentialAgent)
+
+
+@pytest.mark.asyncio
+async def test_live_eval_falls_back_across_providers_on_error(test_settings) -> None:
+    dual_settings = test_settings.model_copy(update={"gemini_api_key": "AIza_test_key"})
+
+    groq = MagicMock()
+    groq.complete_json = AsyncMock(side_effect=ExternalServiceError("Groq 429 RPD limit"))
+    gemini = MagicMock()
+    gemini.complete_json = AsyncMock(
+        return_value={
+            "score": 0.9,
+            "reason": "Verified via Gemini fallback.",
+            "supported_claims": 1,
+            "total_claims": 1,
+        }
+    )
+
+    service = LiveEvalService(groq=groq, gemini=gemini, settings=dual_settings)
+    chunk = RetrievedChunkTelemetry(
+        index=1,
+        chunk_id=uuid4(),
+        document_id=uuid4(),
+        filename="facts.md",
+        page_number=1,
+        chunk_index=0,
+        content="Cairn uses pgvector.",
+        vector_score=0.9,
+        text_score=0.8,
+        rrf_score=0.03,
+    )
+    res_groq_failover = await service.score_faithfulness(
+        user_query="What vector DB does Cairn use?",
+        assistant_response="Cairn uses pgvector [1].",
+        retrieved_chunks=[chunk],
+        llm_provider="groq",
+    )
+    assert res_groq_failover is not None
+    assert res_groq_failover.score == pytest.approx(0.9)
+    gemini.complete_json.assert_awaited_once()
+
+    gemini.complete_json = AsyncMock(side_effect=ExternalServiceError("Gemini 503"))
+    groq.complete_json = AsyncMock(
+        return_value={
+            "score": 0.85,
+            "reason": "Verified via Groq fallback.",
+            "supported_claims": 1,
+            "total_claims": 1,
+        }
+    )
+    res_gemini_failover = await service.score_faithfulness(
+        user_query="What vector DB does Cairn use?",
+        assistant_response="Cairn uses pgvector [1].",
+        retrieved_chunks=[chunk],
+        llm_provider="gemini",
+    )
+    assert res_gemini_failover is not None
+    assert res_gemini_failover.score == pytest.approx(0.85)
+    groq.complete_json.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_adk_router_and_vision_fail_over_from_groq_to_gemini(test_settings) -> None:
+    dual_settings = test_settings.model_copy(update={"gemini_api_key": "AIza_test_key"})
+
+    groq = MagicMock()
+    groq.check_prompt_guard = AsyncMock(return_value=(0.01, False))
+    groq.analyze_images = AsyncMock(side_effect=ExternalServiceError("Groq vision 429"))
+    groq.route_and_rewrite = AsyncMock(
+        return_value=fallback_route_decision(
+            user_query="Explain chart",
+            has_images=True,
+            has_documents=False,
+        )
+    )
+
+    gemini = MagicMock()
+    gemini.analyze_images = AsyncMock(return_value="Gemini vision extracted chart.")
+    gemini.route_and_rewrite = AsyncMock(
+        return_value=RouteDecision(
+            intent="vision_qa",
+            rewritten_query="Explain chart metrics",
+            rationale="Gemini router handled after Groq fallback.",
+        )
+    )
+
+    search = MagicMock()
+    search.search = AsyncMock()
+    live_eval = MagicMock()
+    live_eval.score_faithfulness = AsyncMock(
+        return_value=FaithfulnessResult(score=1.0, reason="Ok", supported_claims=1, total_claims=1)
+    )
+
+    stub_groq = _StubAdkLlm(model="stub-groq", chunks=["should not run"])
+    gemini_vision = _StubAdkLlm(model="stub-gemini-vision", chunks=["Gemini vision answer."])
+    orchestrator = build_adk_orchestrator(
+        groq=groq,
+        gemini=gemini,
+        search=search,
+        live_eval=live_eval,
+        settings=dual_settings,
+        primary_llm=stub_groq,
+        vision_llm=stub_groq,
+        gemini_primary_llm=stub_groq,
+        gemini_vision_llm=gemini_vision,
+        gemini_fallback_llm=gemini_vision,
+    )
+    runtime = AdkChatRuntime(orchestrator)
+
+    img = ImageAttachmentIn(filename="c.png", mime_type="image/png", data_base64="iVBORw0KGgo=")
+    answer, _, trace, _ = await runtime.run_turn(
+        conversation_id=uuid4(),
+        user_message="Explain chart",
+        history=[],
+        images=[img],
+        has_documents=False,
+        llm_provider="groq",
+    )
+
+    assert answer == "Gemini vision answer."
+    gemini.analyze_images.assert_awaited_once()
+    gemini.route_and_rewrite.assert_awaited_once()
+    assert trace.router_model == dual_settings.gemini_fast_model
+    assert trace.active_model == dual_settings.gemini_vision_model
+
+
+@pytest.mark.asyncio
+async def test_gemini_complete_json_falls_back_to_fast_model(test_settings) -> None:
+    svc = GeminiService(
+        settings=test_settings.model_copy(
+            update={
+                "gemini_api_key": "AIza_test_key",
+                "gemini_primary_model": "gemini-primary",
+                "gemini_fast_model": "gemini-fast",
+            }
+        )
+    )
+    called_models: list[str] = []
+
+    async def fake_generate_content(*, model, contents, config):
+        del contents, config
+        called_models.append(model)
+        if model == "gemini-primary":
+            raise RuntimeError("Primary unavailable")
+        return SimpleNamespace(text='{"ok": true}')
+
+    svc._client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content))
+    )
+    result = await svc.complete_json(
+        model="gemini-primary",
+        system_prompt="Return json",
+        user_prompt="ping",
+    )
+    assert result == {"ok": True}
+    assert called_models == ["gemini-primary", "gemini-fast"]
+
+
+def test_groq_rpd_error_is_not_retried_while_tpm_is_retried() -> None:
+    req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    resp = httpx.Response(429, request=req)
+    rpd_exc = RateLimitError(
+        "Rate limit reached on requests per day (RPD): Limit 100, Used 100.",
+        response=resp,
+        body=None,
+    )
+    tpm_exc = RateLimitError(
+        "Rate limit reached on tokens per minute (TPM): Limit 8000.",
+        response=resp,
+        body=None,
+    )
+    assert _is_retryable_groq_error(rpd_exc) is False
+    assert _is_retryable_groq_error(tpm_exc) is True

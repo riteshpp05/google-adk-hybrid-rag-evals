@@ -83,6 +83,21 @@ class Settings(BaseSettings):
     def max_upload_size_bytes(self) -> int:
         return self.max_upload_size_mb * 1024 * 1024
 
+    @staticmethod
+    def _is_configured_secret(value: str | None) -> bool:
+        cleaned = (value or "").strip()
+        if not cleaned or cleaned in {"your-api-key-here", "replace_with_your_gemini_api_key"}:
+            return False
+        return not cleaned.startswith("replace_with_")
+
+    @property
+    def has_groq_key(self) -> bool:
+        return self._is_configured_secret(self.groq_api_key)
+
+    @property
+    def has_gemini_key(self) -> bool:
+        return self._is_configured_secret(self.gemini_api_key)
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

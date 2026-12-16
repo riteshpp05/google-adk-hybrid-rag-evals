@@ -27,7 +27,15 @@ _PLACEHOLDER_GEMINI_KEYS = {"", "replace_with_your_gemini_api_key", "your-api-ke
 def _is_retryable_gemini_error(exc: BaseException) -> bool:
     if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError, TimeoutError)):
         return True
-    return isinstance(exc, APIError) and exc.code in {429, 500, 502, 503, 504}
+    if isinstance(exc, APIError):
+        if exc.code == 429:
+            msg = str(exc).lower()
+            return not any(
+                marker in msg
+                for marker in ("requests per day", "(rpd)", "per_day", "daily limit", "limit 0,")
+            )
+        return exc.code in {500, 502, 503, 504}
+    return False
 
 
 class GeminiService:
@@ -187,28 +195,43 @@ class GeminiService:
         user_prompt: str,
         max_completion_tokens: int = 1024,
     ) -> dict[str, Any]:
-        """Run a deterministic JSON-mode completion for grading/evaluation."""
+        """Run a deterministic JSON-mode completion with fast-model fallback."""
         client = self._get_client()
         retrying = self._make_retry_decorator()
+        candidate_models = [model]
+        if model != self._settings.gemini_fast_model:
+            candidate_models.append(self._settings.gemini_fast_model)
 
-        @retrying
-        async def _call():
-            return await client.aio.models.generate_content(
-                model=model,
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    temperature=0.0,
-                    max_output_tokens=max(max_completion_tokens, 1024),
-                    response_mime_type="application/json",
-                ),
-            )
+        last_exc: Exception | None = None
+        for idx, candidate_model in enumerate(candidate_models):
 
-        try:
-            resp = await _call()
-            return _extract_json_object(resp.text or "{}")
-        except Exception as exc:
-            raise ExternalServiceError(
-                f"Gemini JSON completion failed: {exc}",
-                details={"model": model},
-            ) from exc
+            @retrying
+            async def _call(m: str = candidate_model):
+                return await client.aio.models.generate_content(
+                    model=m,
+                    contents=user_prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_prompt,
+                        temperature=0.0,
+                        max_output_tokens=max(max_completion_tokens, 1024),
+                        response_mime_type="application/json",
+                    ),
+                )
+
+            try:
+                resp = await _call()
+                return _extract_json_object(resp.text or "{}")
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(candidate_models):
+                    logger.warning(
+                        "Gemini JSON completion failed for %s (%s); falling back to %s",
+                        candidate_model,
+                        exc,
+                        candidate_models[idx + 1],
+                    )
+
+        raise ExternalServiceError(
+            f"Gemini JSON completion failed: {last_exc}",
+            details={"model": model},
+        ) from last_exc

@@ -23,7 +23,13 @@ _PLACEHOLDER_API_KEYS = {"", "gsk_replace_with_your_groq_api_key", "your-api-key
 
 
 def _is_retryable_groq_error(exc: BaseException) -> bool:
-    if isinstance(exc, (RateLimitError, APITimeoutError, APIConnectionError)):
+    if isinstance(exc, RateLimitError):
+        msg = str(exc).lower()
+        return not any(
+            marker in msg
+            for marker in ("requests per day", "(rpd)", "per_day", "daily limit", "limit 0,")
+        )
+    if isinstance(exc, (APITimeoutError, APIConnectionError)):
         return True
     return bool(isinstance(exc, APIStatusError) and exc.status_code >= 500)
 
@@ -69,6 +75,7 @@ class RouteDecision:
     intent: Literal["rag_qa", "direct_chat", "vision_qa"]
     rewritten_query: str
     rationale: str
+    is_fallback: bool = False
 
 
 def build_router_prompts(
@@ -121,6 +128,7 @@ def fallback_route_decision(
         intent=fallback_intent,
         rewritten_query=user_query,
         rationale=rationale,
+        is_fallback=True,
     )
 
 

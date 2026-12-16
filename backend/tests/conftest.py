@@ -1,6 +1,12 @@
 import pytest
 
+from app.adk.agents import _MODEL_COOLDOWN_UNTIL
 from app.core.config import Settings
+
+
+@pytest.fixture(autouse=True)
+def _reset_model_cooldowns() -> None:
+    _MODEL_COOLDOWN_UNTIL.clear()
 
 
 @pytest.fixture
