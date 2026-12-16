@@ -12,18 +12,25 @@ Most RAG prototypes break down under two real-world conditions:
 1. **Retrieval blind spots:** Pure vector search misses exact clause IDs, error codes, and financial scheme names; pure keyword search misses semantic paraphrases.
 2. **Opaque latency and hallucinations:** Single-blob LLM chains hide which model ran, why a route was chosen, whether citations actually match retrieved chunks, and where latency was spent.
 
-Cairn splits each turn into explicit **Google ADK** pipeline agents that stream structured telemetry over Server-Sent Events (`POST /api/v1/chat/stream`) directly into the UI trace inspector:
+Cairn runs each turn through an explicit **Google ADK (`App`)** multi-agent pipeline that streams typed telemetry over Server-Sent Events (`POST /api/v1/chat/stream`) directly into the UI trace inspector:
 
 ```mermaid
-flowchart LR
-    U["User Turn (Text / PDF / Image / Voice)"] --> P["ParallelAgent Pre-Flight: GuardrailAgent || VisionAnalysisAgent"]
-    P --> G["PreFlightBarrierAgent"]
-    G -->|flagged >= 0.5| B["BlockedResponseAgent"]
-    G -->|safe| R["RouterAgent (gpt-oss-20b or gemini-3.5-flash-lite)"]
-    R -->|rag_qa / vision_qa| H["HybridRetrievalAgent (bge-m3 + pgvector HNSW & GIN tsvector RRF, k=60)"]
-    R -->|direct_chat| S
-    H --> S["LlmAgent Synthesis (+ search_knowledge_base FunctionTool & Failover)"]
-    S --> E["LiveEvalAgent (Claim Judge & Citation Check)"]
+flowchart TD
+    U["User Turn (Text, PDF, Image, or Voice)"] --> PF
+    subgraph PF["ParallelAgent: Concurrent Pre-Flight"]
+        direction LR
+        G["GuardrailAgent (Prompt Guard 2)"]
+        V["VisionAnalysisAgent (Qwen / Gemini Vision + OCR Guard)"]
+    end
+    PF --> B["PreFlightBarrierAgent"]
+    B -->|"flagged >= 0.5"| BLK["BlockedResponseAgent"]
+    B -->|"safe"| R["RouterAgent (gpt-oss-20b / gemini-3.5-flash-lite)"]
+    R -->|"rag_qa or vision_qa"| H["HybridRetrievalAgent (bge-m3 + pgvector RRF, k=60)"]
+    R -->|"direct_chat"| S
+    H --> S["SynthesisCoordinatorAgent (Groq / Gemini LlmAgent + Failover)"]
+    S -.->|"missing facts (max 1 hop)"| T["FunctionTool: search_knowledge_base"]
+    T -.->|"new chunks & citations"| S
+    S --> E["LiveEvalAgent (Faithfulness & Citation Check)"]
 ```
 
 ---
@@ -31,14 +38,16 @@ flowchart LR
 ## Architecture Decisions & Trade-offs
 
 - **PostgreSQL + `pgvector` RRF over a separate vector DB:** `hybrid_search_chunks()` ([db/init.sql](db/init.sql)) combines an HNSW cosine index (`m=16`, `ef_construction=64`) and a stored `tsvector` GIN index inside one ACID database, pushing conversation scoping into both CTEs (`k=60`, top `30` per branch -> top `6` fused chunks) and enabling `SET LOCAL hnsw.iterative_scan = 'relaxed_order'` per query transaction so filtered multi-conversation HNSW scans retain recall.
+- **Two-stage ADK retrieval (`HybridRetrievalAgent` + `search_knowledge_base` `FunctionTool`):** Pass-1 retrieval keeps latency low on single-hop queries, while text & Gemini vision `LlmAgent`s can invoke `search_knowledge_base` (capped at `1` follow-up call, `top_k <= 4`) when initial excerpts miss a detail. Follow-up chunks deduplicate by `chunk_id`, avoid duplicating pass-1 context across round-2 prompts, and record `search_tool_queries` + `agentic_search_ms` (`Tool Hop`) in the UI Inspector.
+- **Native ADK `ParallelAgent`, `SequentialAgent` & `App` Plugins:** `MultimodalRagOrchestrator` subclasses `SequentialAgent` inside ADK `App(name="cairn")` with `ReflectAndRetryToolPlugin(max_retries=2)` and `CairnTelemetryPlugin` (`BasePlugin`). Guardrail text screening and vision OCR analysis execute concurrently in `ParallelAgent` using disjoint session-state keys reconciled by `PreFlightBarrierAgent`.
 - **Zero-cost local `BAAI/bge-m3` embeddings:** Quantized ONNX FastEmbed (`1024`-dim, L2-normalized) runs off the FastAPI event loop via `asyncio.to_thread()` with chunked batching (`16`), avoiding external embedding API cost and network jitter. *Trade-off: multi-replica backend scaling would duplicate ~1–2 GB ONNX model RAM per process unless moved to a shared embedding sidecar.*
-- **Stateless turn hydration over ADK in-memory sessions:** `AdkChatRuntime` isolates each turn cleanly via ADK `InMemorySessionService` and persists history, citations, and `message_eval_traces` in PostgreSQL so backend processes stay stateless across restarts.
-- **Dual-provider routing + failover:** Synthesis prefers `openai/gpt-oss-120b` (`LiteLlm`) on the Groq route or native ADK `Gemini` (`gemini-3.5-flash`) on the Gemini route, with pre-token automatic failover from `gemini-3.5-flash` to `gemini-3.5-flash-lite` on `503`/`429` spikes (and Groq-to-Gemini failover when both keys are present).
+- **Stateless turn hydration & idempotent schema sync:** `AdkChatRuntime` isolates each turn via `InMemorySessionService` (`StreamingMode.SSE`) and persists messages, citations, and `message_eval_traces` (including `search_tool_queries`) in PostgreSQL; `PersistenceService.ensure_schema()` applies `ADD COLUMN IF NOT EXISTS` at startup so existing Docker volumes upgrade without recreation.
+- **Dual-provider routing + failover:** Synthesis prefers `openai/gpt-oss-120b` (`LiteLlm`) on Groq or native ADK `Gemini` (`gemini-3.5-flash`) on Gemini, failing over automatically before first token delivery on `503`/`429`/rate-limit spikes (`gemini-3.5-flash-lite` fallback across both providers when keys are configured).
 - **Security & resource boundaries:**
   - Bounded `64 KB` chunked upload reader rejects oversized files (`MAX_UPLOAD_SIZE_MB=25`) before buffering in RAM.
-  - Prompt Guard 2 screens both typed user queries and extracted image OCR text against indirect prompt injection; synthesis instructions treat retrieved chunks and OCR output strictly as untrusted data.
+  - Prompt Guard 2 screens both typed user queries and extracted image OCR text against indirect prompt injection; synthesis prompts treat retrieved excerpts and OCR output strictly as untrusted data.
   - Optional static `Authorization: Bearer` middleware (enforced automatically when `APP_ENV=production`) and sliding-window per-IP rate limiting (`RATE_LIMIT_RPM=60`). *Trade-off: in-process rate buckets require Redis or an API gateway once scaling beyond one backend worker.*
-  - Non-root Docker images (`appuser` UID `10001` backend, `nginxinc/nginx-unprivileged` UID `101` frontend), Nginx security headers + `proxy_buffering off` for SSE, `127.0.0.1`-bound Postgres port, and `SET statement_timeout = 15000`.
+  - Non-root Docker images (`appuser` UID `10001` backend, `nginxinc/nginx-unprivileged` UID `101` frontend), Nginx security headers, `expires -1` HTML revalidation (`Cache-Control: no-cache`) + `proxy_buffering off` for SSE, `127.0.0.1`-bound Postgres port, and `SET statement_timeout = 15000`.
 
 ---
 
@@ -63,12 +72,14 @@ flowchart LR
 | `GET /api/v1/health` | DB, `pgvector`, embedding & provider readiness | Exempt from bearer auth |
 | `POST /api/v1/chat/stream` | Execute ADK pipeline & stream SSE events | Accepts `llm_provider: "groq" \| "gemini"`, `images`, `top_k` |
 | `POST /api/v1/documents/ingest` | Parse PDF / text / image, chunk & embed locally | SHA-256 deduplicated globally or per `conversation_id` |
-| `GET / DELETE /api/v1/documents` | List (paginated) or delete indexed documents | Includes global (`null`) + conversation docs |
-| `GET / POST / DELETE /api/v1/conversations` | Manage conversations & persisted trace history | Cascading delete removes messages, citations & traces |
+| `GET /api/v1/documents` | List paginated indexed documents | Includes global (`null`) + conversation-scoped docs |
+| `DELETE /api/v1/documents/{document_id}` | Delete an indexed document & chunks | Cascading delete cleans stored vector/tsvector chunks |
+| `GET / POST /api/v1/conversations` | List or create conversations | Paginated `limit` / `offset` |
+| `GET / DELETE /api/v1/conversations/{conversation_id}` | Load message/eval trace history or delete chat | Cascading delete removes messages, citations & traces |
 | `POST /api/v1/audio/transcribe` | Transcribe WebM / WAV / MP3 voice captures | `25 MB` bounded upload via Groq STT |
 
 Streaming SSE event sequence (`POST /api/v1/chat/stream`):
-`status` -> `guardrail` -> `routing` -> `retrieval` -> `citations` -> `token` (deltas) -> `eval` -> `done` (or `error`).
+`status` -> `guardrail` -> `routing` -> `retrieval` -> `citations` *(+ repeat `status -> retrieval -> citations` if `search_knowledge_base` runs)* -> `token` (deltas) -> `eval` -> `done` (or `error`).
 
 ---
 
@@ -79,30 +90,33 @@ Streaming SSE event sequence (`POST /api/v1/chat/stream`):
 ├── .github/workflows/ci.yml      # CI: backend lint+unit, pgvector integration, offline evals, Vite build
 ├── backend/
 │   ├── app/
-│   │   ├── adk/                  # ADK SequentialAgent/ParallelAgent, FunctionTool, App/Plugins, CLI agent.py
+│   │   ├── adk/                  # ADK orchestration (agents.py, tools.py, plugins.py, runner.py, state.py, agent.py)
 │   │   ├── api/                  # FastAPI routes (chat, documents, audio, health) & bounded upload helpers
 │   │   ├── core/                 # Pydantic Settings, DatabasePool, structured JSON logging, AppError handlers
 │   │   ├── schemas/              # Request/response & SSE frame contracts
 │   │   └── services/             # Groq, Gemini, FastEmbed, HybridSearch, Ingestion, Persistence, LiveEval
-│   ├── tests/                    # Unit/route tests + live PostgreSQL/pgvector integration tests
+│   ├── tests/                    # Unit/route/ADK tests + live PostgreSQL/pgvector integration tests
 │   ├── Dockerfile                # Non-root Python 3.11-slim with split dependency caching
 │   └── pyproject.toml
 ├── frontend/
+│   ├── public/
+│   │   └── favicon.svg           # Stacked-stone CairnMark browser tab icon
 │   ├── src/
 │   │   ├── api/client.ts         # Fetch SSE client + AbortController + optional bearer header
-│   │   ├── components/           # ChatArea, Sidebar, MultimodalComposer, MessageBubble, EvalInspectorDrawer, CitationModal, ErrorBoundary
+│   │   ├── components/           # CairnMark, ChatArea, Sidebar, MultimodalComposer, MessageBubble, VisualBlocks, EvalInspectorDrawer, CitationModal, ErrorBoundary
 │   │   ├── hooks/                # useChatStream, useConversations, useAudioRecorder
 │   │   └── types/api.ts
 │   ├── e2e/chat.spec.ts          # Playwright E2E coverage (Groq citation flow + Gemini switcher)
 │   ├── Dockerfile                # Multi-stage Node 22 build -> non-root nginx-unprivileged (8080)
-│   └── nginx.conf                # Security headers, gzip, SSE proxy_buffering off
+│   └── nginx.conf                # Security headers, gzip, HTML no-cache revalidation, SSE proxy_buffering off
 ├── db/init.sql                   # PostgreSQL 16 + pgvector schema, indexes, triggers, hybrid_search_chunks()
 ├── evals/
 │   ├── corpus/                   # cairn_architecture.md & security_policy.md reference docs
 │   ├── golden_dataset.json       # 20-case benchmark (6 text, 10 RAG, 4 prompt injection)
 │   ├── groq_judge.py             # Custom DeepEval LLM wrapper with JSON Schema enforcement
 │   ├── report.py                 # CI gate checks & JSON/Markdown report generator
-│   └── run_evals.py              # End-to-end eval runner (EVAL_PROVIDER=groq|gemini)
+│   ├── run_evals.py              # End-to-end eval runner (EVAL_PROVIDER=groq|gemini)
+│   └── test_eval_suite.py        # Dataset integrity & offline CI gate threshold tests
 ├── samples/
 │   └── bajaj_finserv_factsheet_Oct.pdf  # 56-page financial PDF for multimodal/table RAG testing
 ├── docker-compose.yml
@@ -123,26 +137,30 @@ Streaming SSE event sequence (`POST /api/v1/chat/stream`):
    ```bash
    docker compose up -d --build --wait
    ```
-3. Open `http://localhost:3000` (health check: `http://localhost:8000/api/v1/health`).
-4. Optional: upload [samples/bajaj_finserv_factsheet_Oct.pdf](samples/bajaj_finserv_factsheet_Oct.pdf) from the composer to test dense financial table & fund retrieval with inline citations.
+3. Open `http://localhost:3000` (API docs: `http://localhost:8000/docs`, health check: `http://localhost:8000/api/v1/health`).
+4. Optional: upload [samples/bajaj_finserv_factsheet_Oct.pdf](samples/bajaj_finserv_factsheet_Oct.pdf) from the composer to test dense financial table & multi-hop `search_knowledge_base` retrieval with inline citations.
 
 ---
 
-## Verification & Automated Evals
+## Verification, ADK Dev UI & Automated Evals
 
-- **Backend lint & unit suite:**
+- **Backend lint & unit suite** (uses `backend` dev dependencies):
   ```bash
   cd backend && ruff check app tests && pytest -v
+  ```
+- **Google ADK Developer Web UI** (inspect agent graph & runs via [backend/app/adk/agent.py](backend/app/adk/agent.py)):
+  ```bash
+  cd backend && adk web app
   ```
 - **Live PostgreSQL + `pgvector` integration tests** (against running Postgres on `5433`):
   ```bash
   cd backend && RUN_PG_TESTS=1 pytest tests/test_postgres_integration.py -v
   ```
-- **Offline eval dataset & CI gate tests:**
+- **Offline eval dataset & CI gate tests** (uses `evals` dependencies from [evals/pyproject.toml](evals/pyproject.toml)):
   ```bash
   cd evals && pytest -v -m "not live_eval"
   ```
-- **Live 20-case DeepEval CI gate** (enforces Faithfulness >= `0.75`, Relevancy >= `0.75`, Context Precision >= `0.70`, Injection Block Rate = `1.00`, Mean TTFT <= `2500 ms`):
+- **Live 20-case DeepEval CI gate** (from repo root using `evals` env; enforces Faithfulness >= `0.75`, Relevancy >= `0.75`, Context Precision >= `0.70`, Injection Block Rate = `1.00`, Mean TTFT <= `2500 ms`):
   ```bash
   python -m evals.run_evals
   ```

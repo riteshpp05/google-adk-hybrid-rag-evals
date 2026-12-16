@@ -1,8 +1,9 @@
 import { Activity, Check, Copy, FileText, ShieldAlert } from "lucide-react";
-import { useState } from "react";
+import { isValidElement, type ReactNode, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ChatMessage, CitationItem } from "../types/api";
+import { DataChartBlock, MermaidBlock, normalizeVisualMarkdown, parseChartSpec } from "./VisualBlocks";
 
 interface MessageBubbleProps {
   message: ChatMessage;
@@ -86,7 +87,8 @@ export function MessageBubble({
   }
 
   const citationMap = new Map(message.citations.map((c) => [c.index, c]));
-  const markdownText = injectCitationLinks(message.content, message.citations);
+  const normalizedContent = normalizeVisualMarkdown(message.content);
+  const markdownText = injectCitationLinks(normalizedContent, message.citations);
   const trace = message.eval_trace;
   const isBlocked = trace?.guardrail_flagged;
   const stageIdx = resolveStageIndex(message.activeStage);
@@ -157,6 +159,29 @@ export function MessageBubble({
           <ReactMarkdown
             remarkPlugins={[remarkGfm]}
             components={{
+              pre: ({ children }) => {
+                if (isValidElement<{ className?: string; children?: ReactNode }>(children)) {
+                  const className =
+                    typeof children.props.className === "string" ? children.props.className : "";
+                  const raw =
+                    typeof children.props.children === "string"
+                      ? children.props.children
+                      : Array.isArray(children.props.children)
+                        ? children.props.children.map((node) => String(node ?? "")).join("")
+                        : "";
+                  if (className.includes("language-mermaid")) {
+                    return <MermaidBlock code={raw} isStreaming={message.isStreaming} />;
+                  }
+                  if (
+                    className.includes("language-chart") ||
+                    ((className.includes("language-json") || !className) &&
+                      parseChartSpec(raw) !== null)
+                  ) {
+                    return <DataChartBlock rawJson={raw} isStreaming={message.isStreaming} />;
+                  }
+                }
+                return <pre>{children}</pre>;
+              },
               a: ({ href, children }) => {
                 if (href?.startsWith("#citation-")) {
                   const idx = Number(href.replace("#citation-", ""));
