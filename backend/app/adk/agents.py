@@ -1,9 +1,11 @@
 import asyncio
 import base64
+import inspect
 import logging
 import time
 from collections.abc import AsyncGenerator
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 from google.adk.agents import BaseAgent, LlmAgent, ParallelAgent, SequentialAgent
@@ -37,6 +39,7 @@ from app.adk.state import (
     STATE_PASS1_CHUNK_COUNT,
     STATE_REQUEST_ID,
     STATE_REWRITTEN_QUERY,
+    STATE_ROUTE_COMPLEXITY,
     STATE_ROUTED_INTENT,
     STATE_ROUTER_MODEL,
     STATE_SEARCH_TOOL_CALLS,
@@ -62,7 +65,11 @@ from app.core.config import Settings
 from app.core.exceptions import ConfigurationError, ExternalServiceError
 from app.schemas.chat import ImageAttachmentIn, SSEEvent
 from app.services.gemini_client import GeminiService
-from app.services.groq_client import GroqService, fallback_route_decision
+from app.services.groq_client import (
+    GroqService,
+    classify_query_complexity,
+    fallback_route_decision,
+)
 from app.services.hybrid_search import HybridSearchService
 from app.services.live_eval import LiveEvalService
 
@@ -105,6 +112,11 @@ def _is_daily_quota_error(exc: BaseException) -> bool:
     return any(
         tok in msg for tok in ("requests per day", "(rpd)", "per_day", "daily limit", "limit 0,")
     )
+
+
+def _is_async_method(obj: object, attr: str) -> bool:
+    fn = getattr(obj, attr, None)
+    return fn is not None and (inspect.iscoroutinefunction(fn) or isinstance(fn, AsyncMock))
 
 
 def _is_transient_synthesis_error(exc: Exception) -> bool:
@@ -485,6 +497,8 @@ class RouterAgent(BaseAgent):
 
         has_images = bool(state.get(STATE_IMAGES))
         has_docs = bool(state.get(STATE_HAS_DOCUMENTS))
+        user_query = str(state[STATE_USER_MESSAGE])
+        history = state.get(STATE_HISTORY) or []
         provider = str(state.get(STATE_LLM_PROVIDER) or self._settings.default_llm_provider)
         primary_provider = "gemini" if (provider == "gemini" and self._gemini is not None) else "groq"
         secondary_provider = (
@@ -497,77 +511,145 @@ class RouterAgent(BaseAgent):
             )
         )
 
+        def _select_active_model(target_provider: str, complexity: str) -> str:
+            use_fast = bool(
+                not has_images and complexity == "fast" and self._settings.enable_cost_cascade
+            )
+            if target_provider == "gemini":
+                if has_images:
+                    return self._settings.gemini_vision_model
+                return (
+                    self._settings.gemini_fast_model
+                    if use_fast
+                    else self._settings.gemini_primary_model
+                )
+            if has_images:
+                return self._settings.groq_vision_model
+            return self._settings.groq_fast_model if use_fast else self._settings.groq_primary_model
+
+        def _select_router_model(target_provider: str) -> str:
+            return (
+                self._settings.gemini_fast_model
+                if target_provider == "gemini"
+                else self._settings.groq_router_model
+            )
+
         async def _route_with(target: str):
             if target == "gemini":
                 assert self._gemini is not None
                 d = await self._gemini.route_and_rewrite(
-                    user_query=state[STATE_USER_MESSAGE],
-                    history=state.get(STATE_HISTORY) or [],
+                    user_query=user_query,
+                    history=history,
                     has_images=has_images,
                     has_documents=has_docs,
                     visual_context=state.get(STATE_VISUAL_CONTEXT) or "",
                 )
-                return (
-                    d,
-                    self._settings.gemini_fast_model,
-                    self._settings.gemini_vision_model if has_images else self._settings.gemini_primary_model,
+            else:
+                d = await self._groq.route_and_rewrite(
+                    user_query=user_query,
+                    history=history,
+                    has_images=has_images,
+                    has_documents=has_docs,
+                    visual_context=state.get(STATE_VISUAL_CONTEXT) or "",
                 )
-            d = await self._groq.route_and_rewrite(
-                user_query=state[STATE_USER_MESSAGE],
-                history=state.get(STATE_HISTORY) or [],
-                has_images=has_images,
-                has_documents=has_docs,
-                visual_context=state.get(STATE_VISUAL_CONTEXT) or "",
-            )
-            return (
-                d,
-                self._settings.groq_router_model,
-                self._settings.groq_vision_model if has_images else self._settings.groq_primary_model,
-            )
+            return d, _select_router_model(target), _select_active_model(target, d.complexity)
 
         resolved_provider = primary_provider
         decision = None
         router_model = ""
         active_model = ""
-        try:
-            decision, router_model, active_model = await _route_with(primary_provider)
-        except Exception as exc:
-            logger.warning("Primary router (%s) raised (%s).", primary_provider, exc)
 
-        if (decision is None or getattr(decision, "is_fallback", False)) and secondary_provider:
-            logger.warning(
-                "Router failover triggered: %s -> %s",
-                primary_provider,
-                secondary_provider,
-            )
-            try:
-                sec_decision, sec_router, sec_active = await _route_with(secondary_provider)
-                if decision is None or not getattr(sec_decision, "is_fallback", False):
-                    decision, router_model, active_model = sec_decision, sec_router, sec_active
-                    resolved_provider = secondary_provider
-            except Exception as exc:
-                logger.warning("Secondary router (%s) failed (%s).", secondary_provider, exc)
-
-        if decision is None:
+        # Zero-cost deterministic short-circuit when neither documents nor images exist
+        if not has_docs and not has_images:
+            short_complexity = classify_query_complexity(user_query, history, has_images=False)
             decision = fallback_route_decision(
-                user_query=state[STATE_USER_MESSAGE],
-                has_images=has_images,
-                has_documents=has_docs,
+                user_query=user_query,
+                has_images=False,
+                has_documents=False,
+                rationale="Deterministic short-circuit (no indexed docs or images).",
             )
-            if primary_provider == "gemini":
-                router_model = self._settings.gemini_fast_model
-                active_model = (
-                    self._settings.gemini_vision_model
-                    if has_images
-                    else self._settings.gemini_primary_model
+            decision.complexity = short_complexity
+            decision.is_fallback = False
+            router_model = "deterministic"
+            active_model = _select_active_model(resolved_provider, short_complexity)
+        else:
+            # Discriminative 0-output-token control plane via Gemini Decisions when available
+            decisions_model = self._settings.gemini_decisions_model
+            can_use_decisions = (
+                self._gemini is not None
+                and self._settings.has_gemini_key
+                and self._settings.enable_decisions_classifier
+                and _is_async_method(self._gemini, "classify_turn")
+                and _MODEL_COOLDOWN_UNTIL.get(decisions_model, 0.0) <= time.monotonic()
+            )
+            decision_cls = None
+            if can_use_decisions and self._gemini is not None:
+                try:
+                    decision_cls = await self._gemini.classify_turn(
+                        user_query=user_query,
+                        history=history,
+                        has_images=has_images,
+                        has_documents=has_docs,
+                        visual_context=state.get(STATE_VISUAL_CONTEXT) or "",
+                    )
+                except Exception as exc:
+                    cooldown = 300.0 if _is_daily_quota_error(exc) else 45.0
+                    _MODEL_COOLDOWN_UNTIL[decisions_model] = time.monotonic() + cooldown
+                    logger.warning(
+                        "Gemini Decisions classifier failed (%s); falling back to generative router.",
+                        exc,
+                    )
+
+            if decision_cls is not None and (
+                decision_cls.intent == "direct_chat" or (not history and not decision_cls.needs_rewrite)
+            ):
+                decision = fallback_route_decision(
+                    user_query=user_query,
+                    has_images=has_images,
+                    has_documents=has_docs,
+                    rationale=f"Classified via {decisions_model} (rewrite skipped).",
                 )
+                decision.intent = decision_cls.intent
+                decision.complexity = decision_cls.complexity
+                decision.is_fallback = False
+                router_model = decisions_model
+                active_model = _select_active_model(resolved_provider, decision.complexity)
             else:
-                router_model = self._settings.groq_router_model
-                active_model = (
-                    self._settings.groq_vision_model
-                    if has_images
-                    else self._settings.groq_primary_model
-                )
+                try:
+                    decision, router_model, active_model = await _route_with(primary_provider)
+                except Exception as exc:
+                    logger.warning("Primary router (%s) raised (%s).", primary_provider, exc)
+
+                if (decision is None or getattr(decision, "is_fallback", False)) and secondary_provider:
+                    logger.warning(
+                        "Router failover triggered: %s -> %s",
+                        primary_provider,
+                        secondary_provider,
+                    )
+                    try:
+                        sec_decision, sec_router, sec_active = await _route_with(secondary_provider)
+                        if decision is None or not getattr(sec_decision, "is_fallback", False):
+                            decision, router_model, active_model = (
+                                sec_decision,
+                                sec_router,
+                                sec_active,
+                            )
+                            resolved_provider = secondary_provider
+                    except Exception as exc:
+                        logger.warning("Secondary router (%s) failed (%s).", secondary_provider, exc)
+
+                if decision is None:
+                    decision = fallback_route_decision(
+                        user_query=user_query,
+                        has_images=has_images,
+                        has_documents=has_docs,
+                    )
+                    router_model = _select_router_model(primary_provider)
+                    active_model = _select_active_model(primary_provider, decision.complexity)
+                elif decision_cls is not None and decision_cls.complexity == "frontier":
+                    decision.complexity = "frontier"
+                    active_model = _select_active_model(resolved_provider, "frontier")
+
         latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
         yield _adk_sse_event(
@@ -580,6 +662,7 @@ class RouterAgent(BaseAgent):
                     "active_model": active_model,
                     "router_model": router_model,
                     "rewritten_query": decision.rewritten_query,
+                    "complexity": decision.complexity,
                     "latency_ms": latency_ms,
                 },
             ),
@@ -588,6 +671,7 @@ class RouterAgent(BaseAgent):
                 STATE_ROUTER_MODEL: router_model,
                 STATE_ROUTED_INTENT: decision.intent,
                 STATE_REWRITTEN_QUERY: decision.rewritten_query,
+                STATE_ROUTE_COMPLEXITY: decision.complexity,
                 STATE_ACTIVE_MODEL: active_model,
                 STATE_TIMINGS: _merged_timings(state, {"router_ms": latency_ms}),
             },
@@ -848,10 +932,11 @@ def _prepare_synthesis_request(
 
 
 class SynthesisCoordinatorAgent(BaseAgent):
-    """ADK synthesis coordinator routing between Groq/Gemini LlmAgents with failover and SSE streaming."""
+    """ADK synthesis coordinator routing between Groq/Gemini LlmAgents with cascading & failover."""
 
     _settings: Settings = PrivateAttr()
     _text_llm_agent: LlmAgent = PrivateAttr()
+    _groq_fast_llm_agent: LlmAgent | None = PrivateAttr()
     _vision_llm_agent: LlmAgent = PrivateAttr()
     _gemini_text_llm_agent: LlmAgent | None = PrivateAttr()
     _gemini_vision_llm_agent: LlmAgent | None = PrivateAttr()
@@ -863,12 +948,14 @@ class SynthesisCoordinatorAgent(BaseAgent):
         text_llm_agent: LlmAgent,
         vision_llm_agent: LlmAgent,
         settings: Settings,
+        groq_fast_llm_agent: LlmAgent | None = None,
         gemini_text_llm_agent: LlmAgent | None = None,
         gemini_vision_llm_agent: LlmAgent | None = None,
         gemini_fallback_llm_agent: LlmAgent | None = None,
     ) -> None:
         sub_agents: list[BaseAgent] = [
             text_llm_agent,
+            *([groq_fast_llm_agent] if groq_fast_llm_agent is not None else []),
             vision_llm_agent,
             *([gemini_text_llm_agent] if gemini_text_llm_agent is not None else []),
             *([gemini_vision_llm_agent] if gemini_vision_llm_agent is not None else []),
@@ -876,15 +963,120 @@ class SynthesisCoordinatorAgent(BaseAgent):
         ]
         super().__init__(
             name="synthesis_coordinator_agent",
-            description="Executes citation-grounded streaming LlmAgent synthesis with multi-provider failover.",
+            description="Executes citation-grounded streaming LlmAgent synthesis with cascading and multi-provider failover.",
             sub_agents=sub_agents,
         )
         self._settings = settings
         self._text_llm_agent = text_llm_agent
+        self._groq_fast_llm_agent = groq_fast_llm_agent
         self._vision_llm_agent = vision_llm_agent
         self._gemini_text_llm_agent = gemini_text_llm_agent
         self._gemini_vision_llm_agent = gemini_vision_llm_agent
         self._gemini_fallback_llm_agent = gemini_fallback_llm_agent
+
+    def _build_candidates(
+        self, *, provider: str, complexity: str, has_images: bool
+    ) -> list[tuple[LlmAgent, str]]:
+        """Build ordered (agent, model) synthesis cascade according to complexity & failover rules."""
+        use_fast = bool(
+            not has_images and complexity == "fast" and self._settings.enable_cost_cascade
+        )
+        ordered: list[tuple[LlmAgent | None, str]] = []
+        has_gemini = self._gemini_text_llm_agent is not None and self._settings.has_gemini_key
+
+        if has_images:
+            if provider == "gemini" and self._gemini_text_llm_agent is not None:
+                ordered.extend(
+                    [
+                        (
+                            self._gemini_vision_llm_agent or self._gemini_text_llm_agent,
+                            self._settings.gemini_vision_model,
+                        ),
+                        (self._gemini_fallback_llm_agent, self._settings.gemini_fast_model),
+                        *(
+                            [(self._vision_llm_agent, self._settings.groq_vision_model)]
+                            if self._settings.has_groq_key
+                            else []
+                        ),
+                    ]
+                )
+            else:
+                ordered.append((self._vision_llm_agent, self._settings.groq_vision_model))
+                if has_gemini:
+                    ordered.extend(
+                        [
+                            (self._gemini_vision_llm_agent, self._settings.gemini_vision_model),
+                            (self._gemini_fallback_llm_agent, self._settings.gemini_fast_model),
+                        ]
+                    )
+        elif provider == "gemini" and self._gemini_text_llm_agent is not None:
+            gemini_seq = (
+                [
+                    (self._gemini_fallback_llm_agent, self._settings.gemini_fast_model),
+                    (self._gemini_text_llm_agent, self._settings.gemini_primary_model),
+                ]
+                if use_fast
+                else [
+                    (self._gemini_text_llm_agent, self._settings.gemini_primary_model),
+                    (self._gemini_fallback_llm_agent, self._settings.gemini_fast_model),
+                ]
+            )
+            ordered.extend(gemini_seq)
+            if self._settings.has_groq_key:
+                ordered.extend(
+                    [
+                        (self._groq_fast_llm_agent, self._settings.groq_fast_model),
+                        (self._text_llm_agent, self._settings.groq_primary_model),
+                    ]
+                    if use_fast
+                    else [
+                        (self._text_llm_agent, self._settings.groq_primary_model),
+                        (self._groq_fast_llm_agent, self._settings.groq_fast_model),
+                    ]
+                )
+        else:
+            groq_seq = (
+                [
+                    (self._groq_fast_llm_agent, self._settings.groq_fast_model),
+                    (self._text_llm_agent, self._settings.groq_primary_model),
+                ]
+                if use_fast
+                else [
+                    (self._text_llm_agent, self._settings.groq_primary_model),
+                    *(
+                        [(self._groq_fast_llm_agent, self._settings.groq_fast_model)]
+                        if self._settings.enable_cost_cascade
+                        else []
+                    ),
+                ]
+            )
+            ordered.extend(groq_seq)
+            if has_gemini:
+                ordered.extend(
+                    [
+                        (self._gemini_fallback_llm_agent, self._settings.gemini_fast_model),
+                        (self._gemini_text_llm_agent, self._settings.gemini_primary_model),
+                    ]
+                    if use_fast
+                    else [
+                        (self._gemini_text_llm_agent, self._settings.gemini_primary_model),
+                        (self._gemini_fallback_llm_agent, self._settings.gemini_fast_model),
+                    ]
+                )
+
+        deduped: list[tuple[LlmAgent, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for agent, model in ordered:
+            if agent is None:
+                continue
+            key = (agent.name, model)
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append((agent, model))
+        if len(deduped) == 1 and not has_gemini:
+            deduped.append(deduped[0])
+        return deduped
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         if ctx.session.state.get(STATE_TURN_TERMINATED):
@@ -894,25 +1086,12 @@ class SynthesisCoordinatorAgent(BaseAgent):
         provider = str(
             ctx.session.state.get(STATE_LLM_PROVIDER) or self._settings.default_llm_provider
         )
-        if provider == "gemini" and self._gemini_text_llm_agent is not None:
-            synth_agent = (
-                self._gemini_vision_llm_agent
-                if has_images and self._gemini_vision_llm_agent is not None
-                else self._gemini_text_llm_agent
-            )
-            default_model = (
-                self._settings.gemini_vision_model
-                if has_images
-                else self._settings.gemini_primary_model
-            )
-        else:
-            synth_agent = self._vision_llm_agent if has_images else self._text_llm_agent
-            default_model = (
-                self._settings.groq_vision_model
-                if has_images
-                else self._settings.groq_primary_model
-            )
-        active_model = str(ctx.session.state.get(STATE_ACTIVE_MODEL) or default_model)
+        complexity = str(ctx.session.state.get(STATE_ROUTE_COMPLEXITY) or "frontier")
+        candidates = self._build_candidates(
+            provider=provider, complexity=complexity, has_images=has_images
+        )
+        synth_agent = candidates[0][0]
+        active_model = str(ctx.session.state.get(STATE_ACTIVE_MODEL) or candidates[0][1])
 
         yield _adk_sse_event(
             ctx,
@@ -933,43 +1112,6 @@ class SynthesisCoordinatorAgent(BaseAgent):
         collected_parts: list[str] = []
         final_text = ""
         token_usage: dict[str, int] = {}
-
-        candidates: list[tuple[LlmAgent, str]] = [(synth_agent, active_model)]
-        if provider == "gemini":
-            if (
-                self._gemini_fallback_llm_agent is not None
-                and active_model != self._settings.gemini_fast_model
-            ):
-                candidates.append((self._gemini_fallback_llm_agent, self._settings.gemini_fast_model))
-            if self._settings.has_groq_key:
-                groq_fallback_agent = self._vision_llm_agent if has_images else self._text_llm_agent
-                groq_fallback_model = (
-                    self._settings.groq_vision_model
-                    if has_images
-                    else self._settings.groq_primary_model
-                )
-                candidates.append((groq_fallback_agent, groq_fallback_model))
-        else:
-            has_gemini_failover = self._settings.has_gemini_key and (
-                self._gemini_text_llm_agent is not None
-                or self._gemini_vision_llm_agent is not None
-                or self._gemini_fallback_llm_agent is not None
-            )
-            if has_gemini_failover:
-                if has_images and self._gemini_vision_llm_agent is not None:
-                    candidates.append(
-                        (self._gemini_vision_llm_agent, self._settings.gemini_vision_model)
-                    )
-                elif not has_images and self._gemini_text_llm_agent is not None:
-                    candidates.append(
-                        (self._gemini_text_llm_agent, self._settings.gemini_primary_model)
-                    )
-                if self._gemini_fallback_llm_agent is not None:
-                    candidates.append(
-                        (self._gemini_fallback_llm_agent, self._settings.gemini_fast_model)
-                    )
-            else:
-                candidates.append((synth_agent, active_model))
 
         now_mono = time.monotonic()
         healthy_candidates = [
@@ -1223,6 +1365,7 @@ class MultimodalRagOrchestrator(SequentialAgent):
         vision_llm_agent: LlmAgent,
         live_eval_agent: LiveEvalAgent,
         settings: Settings,
+        groq_fast_llm_agent: LlmAgent | None = None,
         gemini_text_llm_agent: LlmAgent | None = None,
         gemini_vision_llm_agent: LlmAgent | None = None,
         gemini_fallback_llm_agent: LlmAgent | None = None,
@@ -1238,6 +1381,7 @@ class MultimodalRagOrchestrator(SequentialAgent):
         )
         synthesis_coordinator = SynthesisCoordinatorAgent(
             text_llm_agent=text_llm_agent,
+            groq_fast_llm_agent=groq_fast_llm_agent,
             vision_llm_agent=vision_llm_agent,
             gemini_text_llm_agent=gemini_text_llm_agent,
             gemini_vision_llm_agent=gemini_vision_llm_agent,
@@ -1298,6 +1442,7 @@ def build_adk_orchestrator(
     settings: Settings,
     gemini: GeminiService | None = None,
     primary_llm: BaseLlm | None = None,
+    groq_fast_llm: BaseLlm | None = None,
     vision_llm: BaseLlm | None = None,
     gemini_primary_llm: BaseLlm | None = None,
     gemini_vision_llm: BaseLlm | None = None,
@@ -1305,6 +1450,11 @@ def build_adk_orchestrator(
 ) -> MultimodalRagOrchestrator:
     """Construct the compiled Google ADK multi-agent pipeline."""
     text_llm = primary_llm or _build_litellm_model(settings.groq_primary_model, settings)
+    fast_groq_llm = groq_fast_llm or (
+        primary_llm
+        if primary_llm is not None
+        else _build_litellm_model(settings.groq_fast_model, settings)
+    )
     multimodal_llm = vision_llm or _build_litellm_model(settings.groq_vision_model, settings)
     g_text_llm = gemini_primary_llm or _build_gemini_model(
         settings.gemini_primary_model, settings, retry_attempts=1
@@ -1312,58 +1462,77 @@ def build_adk_orchestrator(
     g_vision_llm = gemini_vision_llm or _build_gemini_model(
         settings.gemini_vision_model, settings, retry_attempts=1
     )
-    g_fallback_llm = gemini_fallback_llm or _build_gemini_model(
-        settings.gemini_fast_model, settings, retry_attempts=2
+    g_fallback_llm = gemini_fallback_llm or (
+        gemini_primary_llm
+        if gemini_primary_llm is not None
+        else _build_gemini_model(settings.gemini_fast_model, settings, retry_attempts=2)
     )
     gemini_gen_config = types.GenerateContentConfig(temperature=0.2, max_output_tokens=2048)
     search_tool = build_search_knowledge_base_tool(search)
 
-    text_llm_agent = LlmAgent(
-        name="text_synthesis_agent",
-        model=text_llm,
-        description="Primary reasoning & citation-grounded synthesis agent (Groq).",
-        instruction="Synthesize accurate, cited answers from the retrieved context.",
+    def _make_synth_agent(
+        name: str,
+        model: BaseLlm,
+        description: str,
+        *,
+        instruction: str = "Synthesize accurate, cited answers from the retrieved context.",
+        tools: list[Any] | None = None,
+        gen_config: types.GenerateContentConfig | None = None,
+    ) -> LlmAgent:
+        kwargs: dict[str, Any] = {
+            "name": name,
+            "model": model,
+            "description": description,
+            "instruction": instruction,
+            "include_contents": "none",
+            "before_model_callback": _prepare_synthesis_request,
+        }
+        if tools is not None:
+            kwargs["tools"] = tools
+        if gen_config is not None:
+            kwargs["generate_content_config"] = gen_config
+        return LlmAgent(**kwargs)
+
+    text_llm_agent = _make_synth_agent(
+        "text_synthesis_agent",
+        text_llm,
+        "Primary reasoning & citation-grounded synthesis agent (Groq).",
         tools=[search_tool],
-        include_contents="none",
-        before_model_callback=_prepare_synthesis_request,
     )
-    vision_llm_agent = LlmAgent(
-        name="vision_synthesis_agent",
-        model=multimodal_llm,
-        description="Multimodal vision + document synthesis agent (Groq).",
+    groq_fast_llm_agent = _make_synth_agent(
+        "groq_fast_synthesis_agent",
+        fast_groq_llm,
+        "Cost-efficient fast synthesis agent (Groq).",
+        tools=[search_tool],
+    )
+    vision_llm_agent = _make_synth_agent(
+        "vision_synthesis_agent",
+        multimodal_llm,
+        "Multimodal vision + document synthesis agent (Groq).",
         instruction="Synthesize accurate answers combining attached images and retrieved context.",
-        include_contents="none",
-        before_model_callback=_prepare_synthesis_request,
     )
-    gemini_text_llm_agent = LlmAgent(
-        name="gemini_text_synthesis_agent",
-        model=g_text_llm,
-        description="Primary reasoning & citation-grounded synthesis agent (Gemini).",
-        instruction="Synthesize accurate, cited answers from the retrieved context.",
+    gemini_text_llm_agent = _make_synth_agent(
+        "gemini_text_synthesis_agent",
+        g_text_llm,
+        "Primary reasoning & citation-grounded synthesis agent (Gemini).",
         tools=[search_tool],
-        generate_content_config=gemini_gen_config,
-        include_contents="none",
-        before_model_callback=_prepare_synthesis_request,
+        gen_config=gemini_gen_config,
     )
-    gemini_vision_llm_agent = LlmAgent(
-        name="gemini_vision_synthesis_agent",
-        model=g_vision_llm,
-        description="Multimodal vision + document synthesis agent (Gemini).",
+    gemini_vision_llm_agent = _make_synth_agent(
+        "gemini_vision_synthesis_agent",
+        g_vision_llm,
+        "Multimodal vision + document synthesis agent (Gemini).",
         instruction="Synthesize accurate answers combining attached images and retrieved context.",
         tools=[search_tool],
-        generate_content_config=gemini_gen_config,
-        include_contents="none",
-        before_model_callback=_prepare_synthesis_request,
+        gen_config=gemini_gen_config,
     )
-    gemini_fallback_llm_agent = LlmAgent(
-        name="gemini_fallback_synthesis_agent",
-        model=g_fallback_llm,
-        description="Fast failover synthesis agent when primary Gemini hits transient load spikes.",
+    gemini_fallback_llm_agent = _make_synth_agent(
+        "gemini_fallback_synthesis_agent",
+        g_fallback_llm,
+        "Fast cascade & failover synthesis agent (Gemini Flash-Lite).",
         instruction="Synthesize accurate, cited answers combining retrieved context and any images.",
         tools=[search_tool],
-        generate_content_config=gemini_gen_config,
-        include_contents="none",
-        before_model_callback=_prepare_synthesis_request,
+        gen_config=gemini_gen_config,
     )
 
     return MultimodalRagOrchestrator(
@@ -1373,6 +1542,7 @@ def build_adk_orchestrator(
         router_agent=RouterAgent(groq=groq, gemini=gemini, settings=settings),
         retrieval_agent=HybridRetrievalAgent(search=search),
         text_llm_agent=text_llm_agent,
+        groq_fast_llm_agent=groq_fast_llm_agent,
         vision_llm_agent=vision_llm_agent,
         gemini_text_llm_agent=gemini_text_llm_agent,
         gemini_vision_llm_agent=gemini_vision_llm_agent,

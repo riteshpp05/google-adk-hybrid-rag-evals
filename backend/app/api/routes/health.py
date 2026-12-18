@@ -33,6 +33,7 @@ async def health_check(
         embedding_ready=embedding_ready,
         models={
             "primary": settings.groq_primary_model,
+            "fast": settings.groq_fast_model,
             "router": settings.groq_router_model,
             "vision": settings.groq_vision_model,
             "stt": settings.groq_stt_model,
@@ -40,6 +41,7 @@ async def health_check(
             "gemini_primary": settings.gemini_primary_model,
             "gemini_fast": settings.gemini_fast_model,
             "gemini_vision": settings.gemini_vision_model,
+            "gemini_decisions": settings.gemini_decisions_model,
         },
         providers={
             "groq": bool(settings.groq_api_key.strip()),

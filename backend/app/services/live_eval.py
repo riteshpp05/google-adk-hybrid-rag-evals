@@ -1,7 +1,9 @@
 import asyncio
+import inspect
 import json
 import logging
 import re
+from unittest.mock import AsyncMock
 
 from app.core.config import Settings
 from app.schemas.chat import RetrievedChunkTelemetry
@@ -57,6 +59,33 @@ class LiveEvalService:
             # Direct conversation or empty output has no retrieval evidence to verify
             return None
 
+        joined_context = "\n\n".join(context_blocks)
+        if self._can_use_decisions_scorer():
+            try:
+                dec_res = await asyncio.wait_for(
+                    self._gemini.score_faithfulness_decision(  # type: ignore[union-attr]
+                        user_query=user_query,
+                        context_text=joined_context,
+                        assistant_response=assistant_response,
+                    ),
+                    timeout=15.0,
+                )
+                if dec_res.score >= 0.75:
+                    return self._finalize_result(
+                        assistant_response=assistant_response,
+                        retrieved_chunks=retrieved_chunks,
+                        score=dec_res.score,
+                        reason=dec_res.reason,
+                        supported_claims=dec_res.supported_claims,
+                        total_claims=dec_res.total_claims,
+                    )
+                logger.info(
+                    "Gemini Decisions flagged low groundedness (%.2f); escalating for detailed claim audit.",
+                    dec_res.score,
+                )
+            except Exception as exc:
+                logger.warning("Gemini Decisions scorer failed (%s); falling back to generative grader.", exc)
+
         system_prompt = (
             "You are a strict RAG Faithfulness Evaluator.\n"
             "Verify whether every factual claim in the assistant's response is supported by the provided context.\n"
@@ -69,7 +98,7 @@ class LiveEvalService:
         user_payload = json.dumps(
             {
                 "question": user_query,
-                "context": "\n\n".join(context_blocks)[:14000],
+                "context": joined_context[:14000],
                 "assistant_answer": assistant_response[:6000],
             }
         )
@@ -129,23 +158,13 @@ class LiveEvalService:
             else:
                 score = 1.0
 
-            prose_without_fences = re.sub(r"```[\s\S]*?```", "", assistant_response)
-            valid_indices = {c.index for c in retrieved_chunks}
-            cited_nums = {
-                int(m[0] or m[1])
-                for m in re.findall(r"\[(\d+)\]|【(\d+)(?:†[^】]*)?】", prose_without_fences)
-            }
-            invalid_refs = sorted(cited_nums - valid_indices) if valid_indices else []
             reason_text = str(
                 parsed.get("reason") or "Faithfulness evaluated against retrieved evidence."
             ).strip()
-            if invalid_refs:
-                score = max(0.0, min(score, 1.0 - 0.25 * len(invalid_refs)))
-                bad_refs = ", ".join(f"[{n}]" for n in invalid_refs)
-                reason_text = f"{reason_text} Out-of-range citation(s): {bad_refs}."
-
-            return FaithfulnessResult(
-                score=round(score, 3),
+            return self._finalize_result(
+                assistant_response=assistant_response,
+                retrieved_chunks=retrieved_chunks,
+                score=score,
                 reason=reason_text,
                 supported_claims=supported_claims,
                 total_claims=total_claims,
@@ -153,3 +172,43 @@ class LiveEvalService:
         except Exception as exc:
             logger.warning("Live faithfulness scoring failed: %s", exc)
             return None
+
+    def _can_use_decisions_scorer(self) -> bool:
+        if not (
+            self._gemini is not None
+            and self._settings.has_gemini_key
+            and self._settings.enable_decisions_classifier
+        ):
+            return False
+        fn = getattr(self._gemini, "score_faithfulness_decision", None)
+        return fn is not None and (inspect.iscoroutinefunction(fn) or isinstance(fn, AsyncMock))
+
+    @staticmethod
+    def _finalize_result(
+        *,
+        assistant_response: str,
+        retrieved_chunks: list[RetrievedChunkTelemetry],
+        score: float,
+        reason: str,
+        supported_claims: int,
+        total_claims: int,
+    ) -> FaithfulnessResult:
+        prose_without_fences = re.sub(r"```[\s\S]*?```", "", assistant_response)
+        valid_indices = {c.index for c in retrieved_chunks}
+        cited_nums = {
+            int(m[0] or m[1])
+            for m in re.findall(r"\[(\d+)\]|【(\d+)(?:†[^】]*)?】", prose_without_fences)
+        }
+        invalid_refs = sorted(cited_nums - valid_indices) if valid_indices else []
+        final_reason = reason
+        final_score = score
+        if invalid_refs:
+            final_score = max(0.0, min(final_score, 1.0 - 0.25 * len(invalid_refs)))
+            bad_refs = ", ".join(f"[{n}]" for n in invalid_refs)
+            final_reason = f"{final_reason} Out-of-range citation(s): {bad_refs}."
+        return FaithfulnessResult(
+            score=round(final_score, 3),
+            reason=final_reason,
+            supported_claims=supported_claims,
+            total_claims=total_claims,
+        )

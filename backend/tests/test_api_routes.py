@@ -126,9 +126,11 @@ def _build_test_app(test_settings) -> FastAPI:
         live_eval=live_eval,
         settings=test_settings,
         primary_llm=stub_llm,
+        groq_fast_llm=stub_llm,
         vision_llm=stub_llm,
         gemini_primary_llm=stub_llm,
         gemini_vision_llm=stub_llm,
+        gemini_fallback_llm=stub_llm,
     )
     adk_runtime = AdkChatRuntime(orchestrator)
 
@@ -194,16 +196,23 @@ async def test_chat_stream_sse_supports_gemini_provider(test_settings) -> None:
     app = _build_test_app(test_settings)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        res = await client.post(
+        fast_res = await client.post(
             "/api/v1/chat/stream",
             json={"message": "Say hello", "llm_provider": "gemini"},
         )
-        assert res.status_code == 200
-        raw = res.text
-        assert "event: routing" in raw
-        assert test_settings.gemini_primary_model in raw
-        assert "Hello " in raw
-        assert "event: done" in raw
+        assert fast_res.status_code == 200
+        fast_raw = fast_res.text
+        assert "event: routing" in fast_raw
+        assert test_settings.gemini_fast_model in fast_raw
+        assert "Hello " in fast_raw
+        assert "event: done" in fast_raw
+
+        frontier_res = await client.post(
+            "/api/v1/chat/stream",
+            json={"message": "Compare latency and plot a chart", "llm_provider": "gemini"},
+        )
+        assert frontier_res.status_code == 200
+        assert test_settings.gemini_primary_model in frontier_res.text
 
 
 @pytest.mark.asyncio

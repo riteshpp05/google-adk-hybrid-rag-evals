@@ -468,7 +468,7 @@ async def test_adk_gemini_fails_over_to_fast_model_on_503(test_settings) -> None
 
     answer, _, trace, emitted = await runtime.run_turn(
         conversation_id=uuid4(),
-        user_message="What is 2 + 2?",
+        user_message="Compare revenue growth and plot a chart.",
         history=[],
         images=[],
         has_documents=False,
@@ -1085,3 +1085,254 @@ def test_groq_rpd_error_is_not_retried_while_tpm_is_retried() -> None:
     )
     assert _is_retryable_groq_error(rpd_exc) is False
     assert _is_retryable_groq_error(tpm_exc) is True
+
+
+@pytest.mark.asyncio
+async def test_adk_deterministic_short_circuit_and_complexity_cascade(test_settings) -> None:
+    """Queries with no docs/images skip LLM routing and cascade fast vs frontier synthesis."""
+    groq = MagicMock()
+    groq.check_prompt_guard = AsyncMock(return_value=(0.01, False))
+    groq.route_and_rewrite = AsyncMock()
+    search = MagicMock()
+    search.search = AsyncMock()
+    live_eval = MagicMock()
+    live_eval.score_faithfulness = AsyncMock(return_value=None)
+
+    frontier_llm = _StubAdkLlm(model="stub-frontier", chunks=["Frontier answer"])
+    fast_llm = _StubAdkLlm(model="stub-fast", chunks=["4"])
+    stub = _StubAdkLlm(model="stub-other")
+
+    orchestrator = build_adk_orchestrator(
+        groq=groq,
+        search=search,
+        live_eval=live_eval,
+        settings=test_settings,
+        primary_llm=frontier_llm,
+        groq_fast_llm=fast_llm,
+        vision_llm=stub,
+        gemini_primary_llm=frontier_llm,
+        gemini_vision_llm=stub,
+        gemini_fallback_llm=fast_llm,
+    )
+    runtime = AdkChatRuntime(orchestrator)
+
+    simple_ans, _, simple_trace, _ = await runtime.run_turn(
+        conversation_id=uuid4(),
+        user_message="What is 2 + 2?",
+        history=[],
+        images=[],
+        has_documents=False,
+        llm_provider="groq",
+    )
+    assert simple_ans == "4"
+    assert simple_trace.router_model == "deterministic"
+    assert simple_trace.active_model == test_settings.groq_fast_model
+    assert len(fast_llm.seen_requests) == 1
+    assert frontier_llm.seen_requests == []
+    groq.route_and_rewrite.assert_not_awaited()
+
+    complex_ans, _, complex_trace, _ = await runtime.run_turn(
+        conversation_id=uuid4(),
+        user_message="Compare fund returns and render a chart.",
+        history=[],
+        images=[],
+        has_documents=False,
+        llm_provider="groq",
+    )
+    assert complex_ans == "Frontier answer"
+    assert complex_trace.router_model == "deterministic"
+    assert complex_trace.active_model == test_settings.groq_primary_model
+    assert len(frontier_llm.seen_requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_gemini_decisions_classifier_skips_rewrite_and_falls_back(test_settings) -> None:
+    """GeminiDecisionsClassifier classifies with 0 output tokens and cools down on HTTP error."""
+    import json
+
+    captured_bodies: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_bodies.append(body)
+        if len(captured_bodies) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "answers": {
+                        "intent": {
+                            "type": "choice",
+                            "choice": "rag_qa",
+                            "probabilities": {"rag_qa": 0.94, "direct_chat": 0.06},
+                            "confidence": 0.94,
+                        },
+                        "needs_rewrite": {"type": "noul", "noul": 0.12, "confidence": 0.88},
+                        "complexity": {
+                            "type": "choice",
+                            "choice": "fast",
+                            "probabilities": {"fast": 0.86, "frontier": 0.14},
+                            "confidence": 0.86,
+                        },
+                    }
+                },
+            )
+        return httpx.Response(429, text="Too Many Requests")
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    dual_settings = test_settings.model_copy(update={"gemini_api_key": "AIza_test_key"})
+    gemini = GeminiService(dual_settings, decisions_http_client=mock_http)
+    gemini.route_and_rewrite = AsyncMock(  # type: ignore[method-assign]
+        return_value=RouteDecision(
+            intent="rag_qa",
+            rewritten_query="fallback rewritten query",
+            rationale="Fallback generative router.",
+            complexity="fast",
+        )
+    )
+
+    groq = MagicMock()
+    groq.check_prompt_guard = AsyncMock(return_value=(0.01, False))
+    groq.route_and_rewrite = AsyncMock(
+        return_value=RouteDecision(
+            intent="rag_qa",
+            rewritten_query="groq fallback query",
+            rationale="Groq fallback.",
+            complexity="frontier",
+        )
+    )
+
+    chunk = RetrievedChunkTelemetry(
+        index=1,
+        chunk_id=uuid4(),
+        document_id=uuid4(),
+        filename="facts.pdf",
+        page_number=1,
+        chunk_index=0,
+        content="Expense ratio is 0.45%.",
+        rrf_score=0.04,
+    )
+    search = MagicMock()
+    search.search = AsyncMock(return_value=([chunk], [], {"retrieval_ms": 2.0}))
+    live_eval = MagicMock()
+    live_eval.score_faithfulness = AsyncMock(return_value=None)
+
+    fast_llm = _StubAdkLlm(model="stub-fast", chunks=["0.45% [1]."])
+    frontier_llm = _StubAdkLlm(model="stub-frontier", chunks=["Frontier response."])
+    orchestrator = build_adk_orchestrator(
+        groq=groq,
+        gemini=gemini,
+        search=search,
+        live_eval=live_eval,
+        settings=dual_settings,
+        primary_llm=frontier_llm,
+        groq_fast_llm=fast_llm,
+        vision_llm=frontier_llm,
+        gemini_primary_llm=frontier_llm,
+        gemini_vision_llm=frontier_llm,
+        gemini_fallback_llm=fast_llm,
+    )
+    runtime = AdkChatRuntime(orchestrator)
+
+    try:
+        answer, _, trace, _ = await runtime.run_turn(
+            conversation_id=uuid4(),
+            user_message="What is the expense ratio?",
+            history=[],
+            images=[],
+            has_documents=True,
+            llm_provider="groq",
+        )
+        assert answer == "0.45% [1]."
+        assert trace.router_model == dual_settings.gemini_decisions_model
+        assert trace.active_model == dual_settings.groq_fast_model
+        assert trace.rewritten_query == "What is the expense ratio?"
+        groq.route_and_rewrite.assert_not_awaited()
+        assert captured_bodies[0]["model"] == dual_settings.gemini_decisions_model
+
+        # Second turn: Decisions returns 429 -> cools down and falls back cleanly to Groq router
+        _, _, trace2, _ = await runtime.run_turn(
+            conversation_id=uuid4(),
+            user_message="Explain more details",
+            history=[],
+            images=[],
+            has_documents=True,
+            llm_provider="groq",
+        )
+        groq.route_and_rewrite.assert_awaited_once()
+        assert trace2.router_model == dual_settings.groq_router_model
+        assert trace2.active_model == dual_settings.groq_primary_model
+    finally:
+        await mock_http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_eval_uses_gemini_decisions_and_escalates_on_low_score(test_settings) -> None:
+    """LiveEval uses 0-output-token Decisions when >= 0.75 and escalates to generative JSON < 0.75."""
+    scores_to_return = [3.8, 1.2]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        val = scores_to_return.pop(0)
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    "groundedness": {
+                        "type": "score",
+                        "score": val,
+                        "probabilities": {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.2, 4: 0.8},
+                        "confidence": 0.91,
+                    }
+                }
+            },
+        )
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    dual_settings = test_settings.model_copy(update={"gemini_api_key": "AIza_test_key"})
+    gemini = GeminiService(dual_settings, decisions_http_client=mock_http)
+    groq = MagicMock()
+    groq.complete_json = AsyncMock(
+        return_value={
+            "total_claims": 1,
+            "supported_claims": 0,
+            "score": 0.25,
+            "reason": "Unsupported claim flagged after Decisions escalation.",
+        }
+    )
+
+    chunk = RetrievedChunkTelemetry(
+        index=1,
+        chunk_id=uuid4(),
+        document_id=uuid4(),
+        filename="facts.md",
+        page_number=1,
+        chunk_index=0,
+        content="Cairn uses pgvector.",
+        rrf_score=0.03,
+    )
+    service = LiveEvalService(groq=groq, gemini=gemini, settings=dual_settings)
+
+    try:
+        fast_eval = await service.score_faithfulness(
+            user_query="What DB?",
+            assistant_response="Cairn uses pgvector [1].",
+            retrieved_chunks=[chunk],
+            llm_provider="groq",
+        )
+        assert fast_eval is not None
+        assert fast_eval.score == pytest.approx(0.95)
+        assert "Gemini Decisions" in fast_eval.reason
+        groq.complete_json.assert_not_awaited()
+
+        escalated_eval = await service.score_faithfulness(
+            user_query="What DB?",
+            assistant_response="Cairn uses Snowflake [1].",
+            retrieved_chunks=[chunk],
+            llm_provider="groq",
+        )
+        assert escalated_eval is not None
+        assert escalated_eval.score == pytest.approx(0.25)
+        assert "Decisions escalation" in escalated_eval.reason
+        groq.complete_json.assert_awaited_once()
+    finally:
+        await mock_http.aclose()

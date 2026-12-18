@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     # Groq API & Model Routing
     groq_api_key: str = Field(default="", repr=False)
     groq_primary_model: str = "openai/gpt-oss-120b"
+    groq_fast_model: str = "openai/gpt-oss-20b"
     groq_router_model: str = "openai/gpt-oss-20b"
     groq_vision_model: str = "qwen/qwen3.8-27b"
     groq_stt_model: str = "whisper-large-v3-turbo"
@@ -47,8 +48,11 @@ class Settings(BaseSettings):
     gemini_primary_model: str = "gemini-3.5-flash"
     gemini_fast_model: str = "gemini-3.5-flash-lite"
     gemini_vision_model: str = "gemini-3.5-flash"
+    gemini_decisions_model: str = "gemini-decision-2"
     gemini_timeout_seconds: float = Field(default=60.0, gt=0.0)
     default_llm_provider: str = Field(default="groq", pattern="^(groq|gemini)$")
+    enable_decisions_classifier: bool = True
+    enable_cost_cascade: bool = True
 
     # Local Embeddings (FastEmbed)
     embedding_model: str = "BAAI/bge-m3"

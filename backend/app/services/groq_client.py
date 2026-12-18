@@ -75,7 +75,33 @@ class RouteDecision:
     intent: Literal["rag_qa", "direct_chat", "vision_qa"]
     rewritten_query: str
     rationale: str
+    complexity: Literal["fast", "frontier"] = "frontier"
     is_fallback: bool = False
+
+
+_FRONTIER_CUE_RE = re.compile(
+    r"\b(chart|graph|plot|diagram|mermaid|flowchart|visual(?:ize| format)?|"
+    r"compare|comparison|versus|vs\.?|benchmark|trade[- ]?off|architecture|"
+    r"refactor|debug|implement|multi[- ]?step|in depth|detailed analysis)\b|```",
+    re.IGNORECASE,
+)
+
+
+def classify_query_complexity(
+    user_query: str,
+    history: list[dict[str, str]] | None = None,
+    *,
+    has_images: bool = False,
+) -> Literal["fast", "frontier"]:
+    """Conservative heuristic separating lightweight turns from frontier-grade tasks."""
+    if has_images:
+        return "frontier"
+    stripped = user_query.strip()
+    if len(stripped) >= 260 or len(history or []) >= 6:
+        return "frontier"
+    if _FRONTIER_CUE_RE.search(stripped):
+        return "frontier"
+    return "fast"
 
 
 def build_router_prompts(
@@ -92,13 +118,17 @@ def build_router_prompts(
     )
     system_prompt = (
         "You are a fast query router and retrieval query rewriter for Cairn, a hybrid-search document workbench.\n"
-        "Return STRICT JSON with keys: intent, rewritten_query, rationale.\n"
+        "Return STRICT JSON with keys: intent, rewritten_query, complexity, rationale.\n"
         "Allowed intent values:\n"
         '- "rag_qa": when documents exist in the knowledge base and the user asks about uploaded documents, '
         "facts, specs, policies, codebases, or anything that could benefit from knowledge-base retrieval.\n"
         '- "vision_qa": when images are attached and no external document retrieval is needed.\n'
         '- "direct_chat": purely conversational greetings, general programming/math questions unrelated to indexed documents, '
         "or when no documents exist and no images are attached.\n"
+        "Allowed complexity values:\n"
+        '- "fast": greetings, single-fact lookups, definitions, or straightforward Q&A.\n'
+        '- "frontier": multi-document comparisons, financial table synthesis, structured charts/graphs/Mermaid diagrams, '
+        "code generation, or complex multi-step reasoning.\n"
         "For rewritten_query: resolve pronouns from recent history and expand key entities/acronyms into a concise "
         "standalone search string optimized for both dense vector and BM25/tsvector keyword retrieval."
     )
@@ -128,6 +158,7 @@ def fallback_route_decision(
         intent=fallback_intent,
         rewritten_query=user_query,
         rationale=rationale,
+        complexity=classify_query_complexity(user_query, has_images=has_images),
         is_fallback=True,
     )
 
@@ -146,12 +177,21 @@ def normalize_route_decision(
     if raw_intent == "rag_qa" and not has_documents:
         raw_intent = "vision_qa" if has_images else "direct_chat"
 
+    raw_complexity = str(parsed.get("complexity", "")).strip().lower()
+    if raw_complexity not in {"fast", "frontier"}:
+        complexity: Literal["fast", "frontier"] = "frontier"
+    elif classify_query_complexity(user_query, has_images=has_images) == "frontier":
+        complexity = "frontier"
+    else:
+        complexity = raw_complexity  # type: ignore[assignment]
+
     rewritten = str(parsed.get("rewritten_query") or user_query).strip() or user_query
     rationale = str(parsed.get("rationale") or "").strip()
     return RouteDecision(
         intent=raw_intent,  # type: ignore[arg-type]
         rewritten_query=rewritten,
         rationale=rationale,
+        complexity=complexity,
     )
 
 

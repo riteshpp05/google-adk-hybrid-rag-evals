@@ -24,13 +24,13 @@ flowchart TD
     end
     PF --> B["PreFlightBarrierAgent"]
     B -->|"flagged >= 0.5"| BLK["BlockedResponseAgent"]
-    B -->|"safe"| R["RouterAgent (gpt-oss-20b / gemini-3.5-flash-lite)"]
+    B -->|"safe"| R["RouterAgent (Deterministic / gemini-decision-2 / Generative Fallback)"]
     R -->|"rag_qa or vision_qa"| H["HybridRetrievalAgent (bge-m3 + pgvector RRF, k=60)"]
-    R -->|"direct_chat"| S
-    H --> S["SynthesisCoordinatorAgent (Groq / Gemini LlmAgent + Failover)"]
+    R -->|"direct_chat (fast / frontier)"| S
+    H --> S["SynthesisCoordinatorAgent (Fast vs Frontier Cascade + Failover)"]
     S -.->|"missing facts (max 1 hop)"| T["FunctionTool: search_knowledge_base"]
     T -.->|"new chunks & citations"| S
-    S --> E["LiveEvalAgent (Faithfulness & Citation Check)"]
+    S --> E["LiveEvalAgent (Decisions Score First + Conditional Audit)"]
 ```
 
 ---
@@ -42,7 +42,7 @@ flowchart TD
 - **Native ADK `ParallelAgent`, `SequentialAgent` & `App` Plugins:** `MultimodalRagOrchestrator` subclasses `SequentialAgent` inside ADK `App(name="cairn")` with `ReflectAndRetryToolPlugin(max_retries=2)` and `CairnTelemetryPlugin` (`BasePlugin`). Guardrail text screening and vision OCR analysis execute concurrently in `ParallelAgent` using disjoint session-state keys reconciled by `PreFlightBarrierAgent`.
 - **Zero-cost local `BAAI/bge-m3` embeddings:** Quantized ONNX FastEmbed (`1024`-dim, L2-normalized) runs off the FastAPI event loop via `asyncio.to_thread()` with chunked batching (`16`), avoiding external embedding API cost and network jitter. *Trade-off: multi-replica backend scaling would duplicate ~1–2 GB ONNX model RAM per process unless moved to a shared embedding sidecar.*
 - **Stateless turn hydration & idempotent schema sync:** `AdkChatRuntime` isolates each turn via `InMemorySessionService` (`StreamingMode.SSE`) and persists messages, citations, and `message_eval_traces` (including `search_tool_queries`) in PostgreSQL; `PersistenceService.ensure_schema()` applies `ADD COLUMN IF NOT EXISTS` at startup so existing Docker volumes upgrade without recreation.
-- **Dual-provider routing + failover:** Synthesis prefers `openai/gpt-oss-120b` (`LiteLlm`) on Groq or native ADK `Gemini` (`gemini-3.5-flash`) on Gemini, failing over automatically before first token delivery on `503`/`429`/rate-limit spikes (`gemini-3.5-flash-lite` fallback across both providers when keys are configured).
+- **Cascading Control Plane & `GeminiDecisionsClassifier`:** `RouterAgent` avoids burning generative tokens whenever possible: (1) turns with no documents or images short-circuit deterministically (`router_model="deterministic"`), (2) document/multimodal turns use Google ADK's zero-output-token `GeminiDecisionsClassifier` (`gemini-decision-2`, single prefill pass classifying `intent`, `needs_rewrite`, and `complexity`), skipping query rewriting unless history/pronouns need expansion, and (3) `SynthesisCoordinatorAgent` cascades `fast` queries to `openai/gpt-oss-20b` / `gemini-3.5-flash-lite` while reserving `openai/gpt-oss-120b` / `gemini-3.5-flash` for `frontier` multi-hop synthesis, charts, comparisons, and code — with automatic RPD cooldown failover across both providers. `LiveEvalService` similarly grades groundedness via zero-output-token `Score` classification first, escalating to generative JSON audit only if scores dip below `0.75`.
 - **Security & resource boundaries:**
   - Bounded `64 KB` chunked upload reader rejects oversized files (`MAX_UPLOAD_SIZE_MB=25`) before buffering in RAM.
   - Prompt Guard 2 screens both typed user queries and extracted image OCR text against indirect prompt injection; synthesis prompts treat retrieved excerpts and OCR output strictly as untrusted data.
@@ -58,8 +58,9 @@ flowchart TD
 | **Prompt Guardrail** | `meta-llama/llama-prompt-guard-2-86m` | `meta-llama/llama-prompt-guard-2-86m` (optional if `GROQ_API_KEY` set) |
 | **Speech-to-Text** | `whisper-large-v3-turbo` | `whisper-large-v3-turbo` |
 | **Vision / OCR** | `qwen/qwen3.8-27b` | `gemini-3.5-flash` (fails over to `gemini-3.5-flash-lite`) |
-| **Router & Live Judge** | `openai/gpt-oss-20b` | `gemini-3.5-flash-lite` |
-| **Synthesis** | `openai/gpt-oss-120b` via `LiteLlm` | `gemini-3.5-flash` via ADK `Gemini` (fails over to `gemini-3.5-flash-lite`) |
+| **Control Plane / Classification** | Deterministic gate + `gemini-decision-2` (with `gpt-oss-20b` fallback) | Deterministic gate + `gemini-decision-2` (with `gemini-3.5-flash-lite` fallback) |
+| **Live Judge** | `gemini-decision-2` Score pass -> `gpt-oss-20b` if `< 0.75` | `gemini-decision-2` Score pass -> `gemini-3.5-flash-lite` if `< 0.75` |
+| **Synthesis Cascade (`fast` / `frontier`)** | `openai/gpt-oss-20b` / `openai/gpt-oss-120b` via `LiteLlm` | `gemini-3.5-flash-lite` / `gemini-3.5-flash` via ADK `Gemini` |
 | **Embeddings** | Local `BAAI/bge-m3` (`1024`-dim via `fastembed`) | Same |
 | **Hybrid Search** | `hybrid_search_chunks()` (HNSW cosine + GIN `tsvector`, RRF `k=60`) | Same |
 

@@ -34,6 +34,7 @@ STATE_ROUTER_MODEL = "router_model"
 STATE_LLM_PROVIDER = "llm_provider"
 STATE_ROUTED_INTENT = "routed_intent"
 STATE_REWRITTEN_QUERY = "rewritten_query"
+STATE_ROUTE_COMPLEXITY = "route_complexity"
 STATE_ACTIVE_MODEL = "active_model"
 
 STATE_CHUNKS = "retrieved_chunks"
@@ -73,6 +74,7 @@ def build_initial_session_state(
         STATE_HAS_DOCUMENTS: has_documents,
         STATE_TOP_K: top_k,
         STATE_LLM_PROVIDER: llm_provider,
+        STATE_ROUTE_COMPLEXITY: "frontier",
         STATE_STARTED_AT: time.perf_counter(),
         STATE_CHUNKS: [],
         STATE_CITATIONS: [],
